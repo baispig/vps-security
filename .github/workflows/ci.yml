@@ -1,52 +1,112 @@
-name: CI
+name: Rust CI
 on:
   push:
-    branches: [main]
+    branches: [v2, main]
   pull_request:
   workflow_dispatch:
-
+  workflow_call:
 permissions:
   contents: read
-
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
+  RUST_VERSION: '1.91.1'
 jobs:
-  checks:
+  quality:
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - name: Verify script, documentation and checksum
+      - name: Check formatting, shell syntax and unit tests
         run: |
-          set -euo pipefail
-          sh -n vps-security.sh
-          bash -n vps-security.sh
-          sha256sum --strict -c SHA256SUMS
-          grep -Fq "$(sha256sum vps-security.sh)" README.md
-          python3 -I tests/test_security.py
-
-  linux:
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt,clippy
+          rustup default "$RUST_VERSION"
+          for f in tests/*.sh scripts/*.sh; do bash -n "$f"; done
+          cargo fmt --all --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
+          git diff --exit-code
+      - name: Exercise kernel Netlink interface inside a private network namespace
+        run: |
+          sudo apt-get -qq update
+          sudo apt-get -y -qq install nftables
+          testbin=$(cargo test --locked --no-run --message-format=json | jq -r 'select(.profile.test == true and .executable != null and .target.name == "vps-security") | .executable' | head -1)
+          sudo env VPS_ISOLATED=yes unshare -n "$testbin" --ignored --nocapture
+  audit:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02
+        with:
+          tool: cargo-audit
+      - run: cargo audit
+  build:
     strategy:
       fail-fast: false
       matrix:
-        image:
-          - debian:12
-          - debian:13
-          - ubuntu:22.04
-          - ubuntu:24.04
-          - ubuntu:26.04
-          - opensuse/leap:16.0
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - name: Run offline tests with real nftables in an isolated container
+      - name: Build and test static Linux binary
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          test "$ARCH" = "$(uname -m)"
+          sudo apt-get -qq update
+          sudo apt-get install -y -qq musl-tools nftables netcat-openbsd iproute2
+          target="$ARCH-unknown-linux-musl"
+          rustup toolchain install "$RUST_VERSION" --profile minimal --target "$target"
+          rustup default "$RUST_VERSION"
+          export SOURCE_DATE_EPOCH="$(git show -s --format=%ct HEAD)"
+          export RUSTFLAGS="--remap-path-prefix=$PWD=/src --remap-path-prefix=$HOME/.cargo=/cargo"
+          CC=musl-gcc cargo build --release --locked --target "$target"
+          mkdir dist
+          file="dist/vps-security-$ARCH-linux-musl"
+          cp "target/$target/release/vps-security" "$file"
+          chmod +x "$file"
+          "$file" --version
+          "$file" template
+          sudo bash tests/traffic.sh "$file"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: binary-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+  distributions:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ["debian:12", "debian:13", "ubuntu:22.04", "ubuntu:24.04", "ubuntu:26.04", "opensuse/leap:16.0", "opensuse/leap:16.1"]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: binary-x86_64
+          path: dist
+      - name: Exercise real nftables with synthetic data
         env:
           IMAGE: ${{ matrix.image }}
         run: |
-          set -euo pipefail
-          docker run --rm --cap-add NET_ADMIN -e TEST_ISOLATED_NFT=1 \
-            --mount "type=bind,src=$PWD,dst=/src,readonly" \
-            "$IMAGE" sh /src/tests/container.sh
+          chmod +x dist/vps-security-x86_64-linux-musl
+          docker run --rm --cap-add NET_ADMIN -e VPS_ISOLATED=yes \
+            -v "$PWD/dist/vps-security-x86_64-linux-musl:/bin/vps-security:ro" \
+            -v "$PWD/tests:/suite:ro" "$IMAGE" sh /suite/container.sh

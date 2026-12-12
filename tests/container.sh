@@ -1,25 +1,51 @@
 #!/bin/sh
-# Only run in a disposable container with its own network namespace.
+# Disposable Docker container only. No host networking or writable source mounts.
 set -eu
 test -f /.dockerenv
-test "${TEST_ISOLATED_NFT:-}" = 1
-cd /src
+test "$VPS_ISOLATED" = yes
 . /etc/os-release
 case "$ID" in
-    debian|ubuntu)
-        export DEBIAN_FRONTEND=noninteractive
-        apt-get -o Acquire::Retries=3 -qq update
-        apt-get -o Acquire::Retries=3 -y -qq install --no-install-recommends python3 nftables ca-certificates
-        ;;
-    opensuse*)
-        zypper --non-interactive install --no-recommends python3 nftables ca-certificates
-        ;;
-    *) exit 1 ;;
+ debian|ubuntu)
+ export DEBIAN_FRONTEND=noninteractive
+ apt-get -o Acquire::Retries=3 -qq update
+ apt-get -o Acquire::Retries=3 -y -qq install --no-install-recommends nftables ca-certificates ;;
+ opensuse*)
+ zypper --non-interactive install --no-recommends nftables ca-certificates ||
+ zypper --non-interactive install --no-recommends nftables ca-certificates ;;
+ *) exit 2 ;;
 esac
-python3 --version
-nft --version
-sh -n vps-security.sh
-bash -n vps-security.sh
-sh vps-security.sh --help
-bash vps-security.sh install --help
-python3 -I tests/test_security.py
+v(){ /bin/vps-security --json "$@"; }
+v --version
+nft add table inet other_application
+v init --mode docker --offline
+v health | grep '"ok":true'
+v list block add 192.0.2.0/24
+v list allow add 192.0.2.2
+v check 192.0.2.1 --port 80 --dnat | grep '"block"'
+v check 192.0.2.2 --port 443 | grep '"exempt"'
+v check 192.0.2.1 --port 8443 --dnat | grep outside-scope
+v ban 198.51.100.2 --for 1h
+v ban 2001:db8::1 --for 10m
+v ban 198.51.100.2 --for 24h
+v trust 2001:db8::8 --for 1h
+v health | grep '"ok":true'
+v export >/tmp/check.toml
+v plan /tmp/check.toml
+v apply /tmp/check.toml --commit
+v observe on
+v health | grep observe
+v observe off
+v unban 198.51.100.2
+v unban 2001:db8::1
+v trust 2001:db8::8 --revoke
+v profile standard --commit
+v health
+v history | grep revision
+if v ban 127.0.0.1 --for 1h; then exit 1; fi
+if v list allow add 0.0.0.0/0; then exit 1; fi
+nft delete table inet vps_guard
+v health --repair | grep '"ok":true'
+nft flush chain inet vps_guard sources
+if v health --repair; then exit 1; fi
+nft list table inet other_application
+echo "PASS $PRETTY_NAME"

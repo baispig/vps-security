@@ -1,6 +1,5 @@
-__pycache__/
-*.py[cod]
-*.nft
-*.log
+/target/
+/dist/
 .env
+*.log
 .DS_Store

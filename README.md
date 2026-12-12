@@ -1,374 +1,194 @@
-# VPS Security
+# VPS Security 2.0 · Rust
 
-[![CI](https://github.com/baispig/vps-security/actions/workflows/ci.yml/badge.svg)](https://github.com/baispig/vps-security/actions/workflows/ci.yml) · [下载 v1.3.0](https://github.com/baispig/vps-security/releases/tag/v1.3.0) · [校验文件](./SHA256SUMS)
+[![Rust CI](https://github.com/baispig/vps-security/actions/workflows/ci.yml/badge.svg?branch=v2)](https://github.com/baispig/vps-security/actions/workflows/ci.yml?query=branch%3Av2)
 
-一个可独立运行的 Linux VPS 安全脚本，提供 IPv4 / IPv6 入站过滤、可选 SSH 限速、主机巡检及可回滚的内核加固。支持 Debian、Ubuntu 和 openSUSE Leap。
+面向 Linux VPS 和容器宿主机的本地入站防护工具。核心为一个静态 Rust 二进制，含终端仪表盘、SQLite、SSH 日志分析、双栈封禁和系统巡检。无需 Python、Fail2ban 或 Web 管理端口。程序按需调用系统提供的 nftables、systemd、OpenSSH 及运维工具。
 
-**默认过滤 Oracle AS31898 和 Spamhaus DROP 中的来源。** 整个 AS31898 内的正常用户也会受到影响。如果管理入口、监控或业务依赖这些地址，请先阅读[白名单与端口](#白名单与端口)。
+**当前为 v2 开发分支。** 正式版发布以前，下面的源码安装方法和 CI 构建产物可用。请先在有控制台入口的测试机验证。v2 采用全新命令、服务、数据目录和策略格式，不读取旧版状态，不提供原地迁移。请勿与其他版本同时部署。不要把旧版的服务、规则或配置复制到本机。
 
-[一键安装](#一键安装) · [检查状态](#检查状态) · [管理与防护](#管理与防护) · [名单与更新](#名单与更新) · [主机加固](#主机加固) · [排查与卸载](#排查与卸载)
+[安装](#安装) · [防误封](#防误封) · [日常管理](#日常管理) · [防护等级](#防护等级) · [名单](#名单与更新) · [策略](#策略与迁移) · [SSH](#ssh-防护) · [巡检](#巡检和通知) · [诊断](#诊断和恢复) · [开发与测试](#开发与测试)
 
-> **远程安装建议**　准备好云控制台并保留当前 SSH 会话。需要防误封回滚时，在下方安装命令末尾加上 `--safe`。从另一条独立 SSH 连接进入同一目录，在 120 秒内执行 `bash ./vps-security.sh confirm`。详见[中文菜单与防误封](#中文菜单与防误封)。
+## 安装
 
-## 一键安装
+目标发行版为 Debian 12 / 13、Ubuntu 22.04 / 24.04 / 26.04 和 openSUSE Leap 16.0 / 16.1。构建架构为 x86_64 和 aarch64。完整安装需要运行中的 systemd、可用的 systemd journal、具有网络管理权限的 Linux 内核和 nftables。受限容器通常没有这些权限。建议安装 iproute2、coreutils、ca-certificates。SSH 防护依赖 OpenSSH 的认证日志。
 
-在服务器的 SSH 会话中，进入自己有写权限的空目录，按场景**选一条**运行。命令会将固定版本保存在当前目录，校验 SHA-256 成功后再安装。已有同名文件时请先换目录。
+### 从源码安装
 
-**普通 VPS** 默认保护宿主机的入站流量。
-
-```bash
-curl -fsSL --proto '=https' --proto-redir '=https' https://github.com/baispig/vps-security/releases/download/v1.3.0/vps-security.sh -o vps-security.sh && echo 'efcd781c151beefba4bc65d0f4635f7cfe6fba4c9ce9e0d7c8af514f7602d5cd  vps-security.sh' | sha256sum -c - && bash ./vps-security.sh --mode vps
-```
-
-**Docker 主机** 额外过滤经 DNAT 转发的 TCP 80、443，同端口的其他转发服务也在范围内。
+准备 Rust 1.91.1 或更新版本、C 编译器、Git 和常规 Linux 开发工具。使用普通用户编译。安装脚本在需要时通过 sudo 提权，缺少 nftables 时尝试通过 apt 或 zypper 安装。
 
 ```bash
-curl -fsSL --proto '=https' --proto-redir '=https' https://github.com/baispig/vps-security/releases/download/v1.3.0/vps-security.sh -o vps-security.sh && echo 'efcd781c151beefba4bc65d0f4635f7cfe6fba4c9ce9e0d7c8af514f7602d5cd  vps-security.sh' | sha256sum -c - && bash ./vps-security.sh --mode docker
+git clone --branch v2 --single-branch https://github.com/baispig/vps-security.git
+cd vps-security
+cargo build --release --locked
+VPS_LOCAL_BINARY="$PWD/target/release/vps-security" bash scripts/install.sh --mode host
 ```
 
-> **保留原 SSH 会话，另开一个会话验证可以重新登录。** 安装时会给识别到的当前 SSH 来源 IP 和本机实际 SSH 端口添加例外。检查输出中的 `SSH exemption`。来源会变化或经跳板登录时，预先准备云控制台和必要的白名单。
+已有可信二进制时可将 `VPS_LOCAL_BINARY` 指向该文件，跳过编译。只对自行构建或已核实来源的文件使用此变量。源代码构建默认使用本机 libc，CI 发布构建使用 musl。Docker 宿主机将 `--mode host` 换成 `--mode docker`。离线试用可加 `--offline`，此时不会下载或启用任何外部名单。
 
-安装启用防火墙、开机恢复、每日刷新和本地日报。执行 `bash ./vps-security.sh menu` 打开中文管理菜单。SSH 限速和主机加固需另行开启。日后可在此目录使用 `bash ./vps-security.sh --help` 查看命令。
+### 发布后的安装入口
 
-### 环境要求
-
-- 下载命令需要 Bash、curl、CA 证书和 `sha256sum`。也可手动下载 [脚本](https://github.com/baispig/vps-security/releases/download/v1.3.0/vps-security.sh) 和 [SHA256SUMS](https://github.com/baispig/vps-security/releases/download/v1.3.0/SHA256SUMS)，在同一目录运行 `sha256sum -c SHA256SUMS`，核对文件后再使用。
-- 安装需要 root 或 `sudo`、支持 nftables 的内核、管理网络规则的权限，以及可访问的软件源和名单数据源。`install` 和 `apply` 会按需用 apt 或 zypper 安装 Python 3、nftables 和 CA 证书。
-- 一键命令使用 systemd。没有 systemd 时，先手动下载并校验，再运行 `bash ./vps-security.sh apply --mode vps` 或 `bash ./vps-security.sh apply --mode docker`。此时需自行安排开机恢复和更新。
-- 已有其他防火墙管理脚本时，请先检查现有规则、白名单和定时任务。本程序只管理自己的表和文件，没有自动迁移功能。
-
-### 安装前预览
-
-已校验脚本、有 Python 3 和 CA 证书时，可在加载规则前预览。示例按普通 VPS 的默认设置生成规则文件。
+只有在 [Releases](https://github.com/baispig/vps-security/releases) 出现对应的 v2.0.0 正式版后才使用下方命令。安装器校验发布文件中的 SHA-256。若本机安装了支持 `gh attestation verify` 及 `--source-ref` 的新版 GitHub CLI，可先核验安装器，再用 `VPS_VERIFY_ATTESTATION=1` 核验二进制来源。源码安装无需 GitHub 登录。
 
 ```bash
-bash ./vps-security.sh preview --mode vps > preview.nft
+curl -fsSL --proto '=https' --proto-redir '=https' https://github.com/baispig/vps-security/releases/download/v2.0.0/install.sh -o install.sh && bash install.sh --mode host
 ```
-
-`preview` 会联网并按本次选项生成规则，不读取已有设置。已有安装请用 `status` 核对当前配置。不要短时间反复下载名单。
-
-## 检查状态
 
 ```bash
-bash ./vps-security.sh status
-bash ./vps-security.sh audit
+gh attestation verify install.sh --repo baispig/vps-security --signer-workflow baispig/vps-security/.github/workflows/release.yml --source-ref refs/tags/v2.0.0
+VPS_VERIFY_ATTESTATION=1 bash install.sh --mode host
 ```
 
-| 输出 | 如何判断 |
-| --- | --- |
-| `inet vps_security: present` | 内核中存在脚本的规则表。显示 `missing` 时，即使有缓存也需要恢复规则 |
-| `Installed mode`、`DNAT TCP ports` | 默认分别为 `vps` 和 `[]`，Docker 模式默认端口为 `[80, 443]` |
-| `Spamhaus DROP: on` | 已启用双栈 DROP，数字是合并前的记录数 |
-| `Automatic SSH exemption` | 应与服务器看到的 SSH 来源和本机 SSH 端口一致 |
-| `Last successful update` | 上一次成功生成规则的时间。`status` 中的 `counter packets` 计数在规则重载后重置 |
-| `vps-security-refresh.timer` 和 `vps-security-restore.service` | 使用 systemd 安装后，分别应为 `active` 和 `enabled` |
+安装器会安装 `/usr/local/sbin/vps-security` 和受管服务，然后首次执行 `init --safe`。默认启用 Oracle AS31898 和 Spamhaus DROP 双栈过滤，未启用 SSH 自动封禁、主机加固、外部告警或自愈。AS31898 包含正常用户，依赖该网络的管理入口、代理、监控或业务请先使用 `--observe`。选择 `auto` 模式时通过本机 Docker / Podman 套接字识别容器环境，无法识别时使用 host。确认实际端口映射后再应用。
 
-## 管理与防护
+## 防误封
 
-[中文菜单与防误封](#中文菜单与防误封) · [防护等级](#防护等级) · [诊断与自愈](#诊断自愈和名单更新) · [配置迁移](#配置迁移与历史版本) · [巡检](#增强巡检) · [临时封禁](#临时封禁) · [自动封禁](#自动封禁) · [安全评分与日报](#安全评分与日报) · [Telegram 通知](#telegram-通知) · [来源查询](#查询某个来源会不会被拦截)
-
-`install` 会同时启用本机统计和每日报告，**不会自动启用 Fail2ban 或向 Telegram 发送消息**。SSH 自动封禁、手动临时封禁和永久名单分别管理。
-
-### 从旧版升级
-
-推荐先读下节的自动回滚步骤。将新版脚本与配套的 `SHA256SUMS` 放到独立目录。先在原 SSH 会话内核对 `status`，然后在新目录运行下面的命令。它会更新 systemd 使用的程序副本和本地缓存，保留原有模式、白名单、额外 ASN 和限速设置。首次升级需要联网获取名单来源。没有 systemd 时请将 `install` 改为 `apply`。
+**保留原 SSH 连接以及云控制台入口。** 初次安装或远程策略变更显示 `pending: true` 后，务必在 120 秒内再开一条独立 SSH 连接。请勿使用同一连接的复用通道。新连接先检查访问，再确认。
 
 ```bash
-echo 'efcd781c151beefba4bc65d0f4635f7cfe6fba4c9ce9e0d7c8af514f7602d5cd  vps-security.sh' | sha256sum -c - && bash ./vps-security.sh install
+sudo vps-security status
+sudo vps-security confirm
+sudo vps-security health
 ```
 
-旧版缓存只有合并后的规则，无法准确反查来源。仅复制脚本不会升级后台任务。若提示服务版本不一致或缺少来源信息，请用同一份新版脚本重新安装。
+- 通过 OpenSSH 会话祖先进程的创建时间判断新连接。推荐直接使用 SSH 登录，在通过 sudo 运行时保留 `SSH_CONNECTION`。多层跳板、tmux、会话代理和特殊 SSH 实现可能无法识别。控制台本地变更可显式加 `--safe` 开启确认流程。
+- 原会话可执行 `sudo vps-security cancel`。超过时限后恢复定时器会尝试回退，正常调度间隔约 3 秒。等待确认时重启也会回退。网络、硬件、外部防火墙或 systemd 故障可能影响恢复。
+- `install` 单独部署二进制及服务。`init` 才加载初始策略。首次确认超时会撤回策略，已安装的程序保留。`sudo vps-security init --mode host --safe` 可重试。
+- 手动临时封禁、信任和解封直接生效。变更前会拒绝封禁已识别的管理来源及白名单内的来源。`--dry-run` 可用于预览临时封禁。
+- 配置变更由 SQLite 保存待确认事务。内核规则和数据库分别提交，异常退出时通过待确认记录、状态校验和定时恢复处理。升级程序、策略回退、临时名单各自独立。
 
-### 中文菜单与防误封
-
-在有终端的 SSH 会话中执行 `bash ./vps-security.sh menu`。菜单可以安装、查看状态、维护名单、管理 SSH、查看报告、配置告警、回滚、迁移和卸载。后台任务继续使用非交互命令，脚本不开放 Web 管理端口。
-
-**远程安装推荐使用 120 秒确认模式。** 普通安装命令仍然立即生效。先核对可信来源并准备云控制台，保留原 SSH 连接。在解压目录中执行下面的命令。新装需要 systemd。
+## 日常管理
 
 ```bash
-sha256sum -c SHA256SUMS && bash ./vps-security.sh install --safe
+sudo vps-security
+sudo vps-security --lang en menu
+vps-security status
+sudo vps-security --json health
+sudo vps-security score
+sudo vps-security report
+sudo vps-security report --date 2026-12-01
+sudo vps-security events
+sudo vps-security --help
 ```
 
-看到 `Safe mode` 后，用另一个独立 SSH 连接登录，进入同一目录，在 120 秒内执行 `bash ./vps-security.sh confirm`。使用连接复用的客户端可用 `ssh -o ControlMaster=no -o ControlPath=none` 加上原连接参数重新连接。检查从公网到管理端口和业务端口的可达性。原会话直接确认会被拒绝。从本地控制台发起时允许在控制台确认。
+默认打开中文终端菜单。`--lang en` 切换英文显示，底层日志、部分参数名和诊断保留英文。`--json` 用于机器读取，`export` 和 `template` 输出 TOML。普通用户 `status` 读取最近一次监控时写入的摘要，首次采样前可能尚无数据。root 查看实时状态。`health` 发现异常返回退出码 2。
 
-- 无法重新登录时等待超时回滚，或从原会话执行 `bash ./vps-security.sh cancel`。等待期间避免其他变更。重启时优先回退未确认的配置。定时任务调度、进程锁和系统故障可能影响实际恢复时间，始终保留云控制台入口。
-- `install`、`apply`、`policy`、`ban` 和 `unban` 支持 `--safe`。首次使用先执行 `install --safe`。升级回滚会还原之前的程序副本、受管服务和防火墙状态，不卸载系统依赖。
-- `profile`、`import`、`revert` 默认预览。加 `--confirm` 暂时应用防火墙变更，仍需另开连接执行 `confirm`。示例 `bash ./vps-security.sh policy --add-block 192.0.2.20 --safe`。
-- 只回退本脚本的变更。发现外部同名表时会停止，请从控制台核对所有权。`rollback` 单独用于内核参数快照。
+## 防护等级
 
-### 防护等级
+预设只更改限速、内置 SSH 防护、内核基线、执行模式和自愈开关。三个预设均打开有条件自愈，并退出观察模式。已有名单、主机模式和转发端口保留。
 
-先安装，再选择等级。主机模式 `vps` 或 `docker`、手动名单及其他 ASN 保留。三个预设都开启执行模式、AS31898、Spamhaus DROP 和有条件的缺表恢复。升级不会自动切换预设。
-
-| 预设 | 预览命令 | 应用内容 |
-| --- | --- | --- |
-| 轻量 | `bash ./vps-security.sh profile light` | 关闭 SSH 连接限速和 DShield |
-| 标准 | `bash ./vps-security.sh profile standard` | 开启当前本机 SSH 端口的连接限速，关闭 DShield |
-| 严格 | `bash ./vps-security.sh profile strict` | 开启 SSH 限速和 DShield，重连确认时启用独立 Fail2ban 并执行内核基线加固 |
-
-标准模式可执行 `bash ./vps-security.sh profile standard --confirm`。严格模式先阅读下方条款和[自动封禁](#自动封禁)的依赖要求，确认适用后执行 `bash ./vps-security.sh profile strict --accept-dshield --confirm`。确认连接应使用受信任的相同管理地址和 SSH 服务端口。留存输出中的内核快照编号。
-
-严格模式和单独的 `install --dshield` 使用 [DShield 推荐名单](https://feeds.dshield.org/block.txt)，包含 20 个 IPv4 /24 网段，来源标注 [CC BY-NC-SA 2.5](https://creativecommons.org/licenses/by-nc-sa/2.5/)。商业用途请先核对许可，可采用标准模式并单独选择 SSH 防护和加固。共享网段可能有正常用户。使用 `bash ./vps-security.sh install --no-dshield` 可关闭这一来源。
-
-切回轻量或标准模式不会自动解除此前已启用的 SSH 自动封禁或撤销已应用的内核加固。需要关闭时用 `autoban disable` 和 `rollback` 分别操作。预设也不会改写系统原有的 Fail2ban 服务或 SSH 配置。
-
-### 诊断、自愈和名单更新
-
-| 操作 | 命令 |
-| --- | --- |
-| 核对缓存、内核规则、受管服务、来源时间 | `bash ./vps-security.sh health` |
-| 尝试恢复损坏的缓存或缺失的表 | `bash ./vps-security.sh health --repair` |
-| 允许监控自动重建缺失的表 | `bash ./vps-security.sh install --heal` |
-| 关闭自动重建 | `bash ./vps-security.sh install --no-heal` |
-
-`health` 有异常时返回非零状态。校验包含缓存摘要、所有权标记、实际规则、静态集合和活动临时封禁。正常变化的包计数及限速桶不计入静态摘要。自动重建默认关闭，启用后监控最多每小时尝试一次。遇到启用中的 UFW、firewalld、规则冲突、缓存损坏或同名表时只报告问题。核对现场后可使用 `health --repair` 从已验证的本地副本恢复缓存。若现有受管表被修改，先检查 `sudo nft list table inet vps_security`，确认可以覆盖后再使用 `restore`。本机校验用于发现损坏，不能抵御获得 root 权限后的篡改。
-
-脚本分别记录每个 ASN、DROPv4、DROPv6 和 DShield 的发布时间和下载时间。首次安装必须有完整有效数据。刷新时如果某一来源异常，沿用它上次验证过的版本，并更新其他可用来源。所有来源都不可用时保留现有规则。请检查 `health` 输出中的 `stale or cached`，缓存可能已经过期。
-
-- 拒绝发布时间在未来超过一小时、RIPEstat 或 DShield 早于 3 天、DROP 早于 7 天的新数据。每个 DROP 地址族的自动下载请求至少间隔一小时。预览不会写入持久缓存，请避免频繁预览。
-- 相对上次数据，单个地址族的前缀数或覆盖地址数低于一半或超过两倍时暂停该来源替换。人工核对后可用 `bash ./vps-security.sh refresh --accept-change` 仅放宽该次幅度检查，时间和格式检查仍然有效。
-
-### 配置迁移与历史版本
-
-在源主机导出后，通过可信通道把 JSON 复制到目标主机。导出前请设置文件权限，文件包含手动名单和端口等运维信息。
+| 预设 | SSH 连接限速 | 自动封禁 | 内核基线 |
+| --- | --- | --- | --- |
+| light | 关闭 | 关闭 | 关闭 |
+| standard | 开启 | 关闭 | 关闭 |
+| strict | 开启 | 开启 | 开启 |
 
 ```bash
-umask 077
-bash ./vps-security.sh export > policy.json
+sudo vps-security profile standard
+sudo vps-security profile standard --commit
 ```
 
-目标主机先安装同版脚本，在 SSH 连接中预览，再暂时应用并另开连接确认。
-
-```bash
-bash ./vps-security.sh import < policy.json
-bash ./vps-security.sh import --confirm < policy.json
-```
-
-包含 DShield 的备份需在应用时增加 `--accept-dshield`。迁移白名单、黑名单、ASN、DNAT、限速开关和来源选项。目标主机会重新识别当前 SSH 管理来源和端口，保留目标机临时封禁。不会导出 Telegram 凭据、自动信任地址、Fail2ban 数据库、临时名单、原始规则、内核快照或日志。
-
-本机保留最近 5 份先前校验通过的策略快照。`bash ./vps-security.sh history` 列出编号，`bash ./vps-security.sh revert REVISION_ID` 预览，`bash ./vps-security.sh revert REVISION_ID --confirm` 离线恢复。将 `REVISION_ID` 替换为完整编号。恢复后另开连接执行 `confirm`。旧快照中的名单可能较旧，请检查 `health` 并按需刷新。软件版本回退应在 `install --safe` 的确认期限内操作。
-
-### 增强巡检
-
-`bash ./vps-security.sh inspect` 在本机检查 SSH 配置和密钥权限、UID 0 账号、最近成功 SSH 登录、磁盘与 journal 占用、监听端口、Docker TCP 管理端口、其他防火墙服务、软件更新及安全更新线索。APT 根据模拟升级结果的来源标签估算，zypper 使用本机安全补丁分类。缓存过旧时数据可能不完整，`None` 表示无法判断。
-
-确认当前主机状态可信后执行 `bash ./vps-security.sh inspect --record`。后续巡检和监控会比较非回环监听端口、账号配置、sudo、SSH、Docker 和受管内核配置的摘要。文件范围限定为指定路径中不超过 1 MiB 的 root 所有普通文件。再次记录会替换原基线。基线中不保存私钥内容或登录日志，巡检命令的本地输出可能含地址、用户名等敏感信息。
-
-### 临时封禁
-
-将示例中的地址替换成要处理的单个 IPv4 或 IPv6。默认执行模式下，临时规则覆盖宿主机和已配置的 DNAT 端口。观察模式下仅计数。脚本拒绝临时封禁当前 SSH 来源、保存的 SSH 管理来源和手动白名单内的地址。
-
-| 操作 | 命令 |
-| --- | --- |
-| 预演封禁一小时 | `bash ./vps-security.sh ban 192.0.2.42 --for 1h --dry-run` |
-| 封禁一小时 | `bash ./vps-security.sh ban 192.0.2.42 --for 1h` |
-| 封禁 IPv6 地址一天 | `bash ./vps-security.sh ban 2001:db8::42 --for 24h` |
-| 按到期时间查看临时名单 | `bash ./vps-security.sh bans` |
-| 提前解除临时封禁 | `bash ./vps-security.sh unban 192.0.2.42` |
-
-`--for` 支持整数加 `s`、`m`、`h` 或 `d`，范围 1 秒至 30 天。重复封禁同一地址会从本次命令开始重新计时。内核自动移除到期条目。脚本保存 UTC 到期时间，重启或刷新时仅恢复剩余时长，请保持系统时间准确。`unban` 不会解除其他规则或 Fail2ban 的拦截。
-
-### 自动封禁
-
-可选功能，需要 systemd、OpenSSH、Fail2ban 的 `sshd` 过滤器和 nftables 动作，以及对应 Python 的 systemd 日志绑定。先查看 `sudo fail2ban-client status`。如果系统已有 `sshd` 保护，建议继续使用现有配置，避免同一个端口被两套规则重复处理。
-
-缺少依赖时，可使用发行版软件包。Debian、Ubuntu 通常为 `sudo apt-get install fail2ban python3-systemd`。openSUSE Leap 16.0 可用 `sudo zypper install fail2ban python313-systemd`，其他版本请先用 `zypper search systemd` 核对对应 Python 版本。安装软件包可能启动发行版自带服务，请先保留原 SSH 会话和云控制台入口。
-
-| 操作 | 命令 |
-| --- | --- |
-| 启用，默认识别当前 SSH 端口或唯一的 sshd 端口 | `bash ./vps-security.sh autoban enable` |
-| 手动指定本机已配置的 SSH 端口 | `bash ./vps-security.sh autoban enable --port 2222` |
-| 查看失败和自动封禁统计 | `bash ./vps-security.sh autoban status` |
-| 关闭并移除独立防护服务 | `bash ./vps-security.sh autoban disable` |
-
-同一来源在 10 分钟内触发 5 次 [Fail2ban](https://manpages.debian.org/bookworm/fail2ban/jail.conf.5.en.html) SSH 失败匹配后，只封禁其访问所选 SSH 端口的流量，首次持续 1 小时。单独的 `vps-security-autoban.service` 使用 `vps-sshd` 规则、独立套接字和 `inet vps_security_ssh` 表，不改系统的 Fail2ban 配置。
-
-- 使用 [Fail2ban 的递增封禁](https://github.com/fail2ban/fail2ban/blob/master/config/jail.conf) 和独立持久数据库，按有效历史依次封禁 1 小时、6 小时、24 小时、7 天、30 天，最长 30 天。数据库清理周期配置为 31 天。重启后恢复仍有效的自动封禁。手动解封可能一并清除该 IP 的历史。关闭独立服务保留数据库，卸载时清除。使用过早期无数据库开发版的主机，请先关闭独立服务，升级后再重新启用。
-- 自动防护忽略回环、保存的管理来源、手动白名单和主动添加的临时信任。切换管理 IP 后从新 SSH 会话运行 `bash ./vps-security.sh trust rotate`，更新管理来源与端口并同步防护例外。手动白名单独立保留，旧地址若仍在该列表中，请按需移除。
-- `bash ./vps-security.sh trust list` 显示信任范围。`bash ./vps-security.sh trust add 192.0.2.8 --for 1h` 只添加自动封禁例外，不绕过基础名单。`bash ./vps-security.sh trust revoke 192.0.2.8` 可提前撤销。到期后由下一次监控同步，通常有最多约 5 分钟延迟，需保持监控服务运行。同步会重启独立服务。
-- `bash ./vps-security.sh autoban history` 查看本机最近 100 条记录，`bash ./vps-security.sh autoban unban 192.0.2.8` 手动解除自动封禁。
-- 启用期间不能切换到观察模式。先执行 `autoban disable`。外部 Fail2ban、云防火墙和其他规则仍独立生效。
-- `check` 只解释本脚本的缓存名单和限速策略。遇到 SSH 访问问题时也应核对 `autoban status` 及系统原有的封禁服务。
-
-### 安全评分与日报
-
-```bash
-bash ./vps-security.sh score
-bash ./vps-security.sh report
-```
-
-`score` 可在安装防火墙之前使用。它检查 9 项内核参数、SSH 密码及交互认证、root 登录、规则表与执行模式、非回环监听和本地软件包更新状态。各项等权，得分按通过项占可用项的百分比计算，`UNKNOWN` 不计入分母。请同时查看覆盖项数和 `REVIEW` 项目。
-
-监听检查列出非回环 TCP/UDP 端口，提示复核 TCP 23、2375、3306、5432、6379 和 27017。监听不代表公网可达。软件包检查只使用本机元数据，不会联网更新索引或安装补丁。分数仅用于对照本机配置。
-
-| 需求 | 命令 |
-| --- | --- |
-| 查看评分明细的 JSON | `bash ./vps-security.sh score --json` |
-| 查看今天的统计 | `bash ./vps-security.sh report --json` |
-| 查看已归档的 UTC 日期，请替换日期 | `bash ./vps-security.sh report --date 2026-12-01` |
-| 手动采样并处理已启用的告警 | `bash ./vps-security.sh monitor` |
-
-`vps-security-monitor.timer` 每 5 分钟采样一次。在 UTC 换日后的首次采样时归档前一天的报告，保留最近 30 份。安装当天从启用时开始统计。手动 `apply` 不创建定时器，需自行定期执行 `monitor` 才能自动归档。
-
-报告区分本脚本的丢包和观察命中，列出 SSH 成功、失败日志数、生成报告时的临时名单数量与评分。计数不包括外部规则或独立 Fail2ban 的丢包。按采样时间归日，跨日、宕机和规则被外部清空都可能带来偏差。SSH 统计依赖本地 journal，读取最多最近 10,001 行，`limited` 为真时仅代表抽样范围。日志中的失败行数与 Fail2ban 匹配次数可能不同。
-
-### Telegram 通知
-
-仅在安装本脚本的 systemd 定时器后可开启。准备一个机器人的令牌和目标会话数字 ID。请在可信的交互式终端运行配置命令，按提示输入会话 ID 和隐藏的令牌。不要把令牌写入命令行、代码库或聊天记录。
-
-| 操作 | 命令 |
-| --- | --- |
-| 配置并开启后续推送 | `bash ./vps-security.sh telegram enable` |
-| 检查是否已配置，不显示令牌 | `bash ./vps-security.sh telegram status` |
-| 向配置的会话实际发送一条测试消息 | `bash ./vps-security.sh telegram test` |
-| 停止推送并删除本地凭据 | `bash ./vps-security.sh telegram disable` |
-
-启用后，脚本通过 [Telegram Bot API](https://core.telegram.org/bots/api#sendmessage) 发送每日汇总和异常告警。触发条件包括采样窗口内至少 10 条 SSH 失败日志、规则或缓存异常、主机基线变化、自动防护停止或名单刷新失败。默认查看最近 5 分钟，定时任务延迟时从上次成功读取时间补查，最多追溯 24 小时。同类告警成功发送后冷却 1 小时。正文只包含事件类别、日期、统计数字或评分，不附带原始日志、用户名或来源 IP。
-
-发送失败的摘要会进入本机队列。定时器按 5 分钟至 1 小时的递增间隔重试，遇到接口限流时尊重建议等待时间。待发送摘要最多保留 48 小时，关闭或重新配置会清空队列。网络超时可能导致重复通知。
-
-凭据保存在 `/var/lib/vps-security/telegram.json`，权限为 `0600`。不要分享或公开该目录的备份。通知失败时检查 `sudo journalctl -u vps-security-monitor.service -n 30 --no-pager`。`remove` 会清除本脚本的自动防护、监控、通知凭据和报告，保留内核加固设置和对应快照。
-
-### 查询某个来源会不会被拦截
-
-`check` 不下载名单，也不会尝试连接目标。把示例 IP 换成实际来源，`--port` 填服务器接收请求的 TCP 端口。检查 Docker 映射时加 `--dnat`，使用映射前的端口。
-
-```bash
-bash ./vps-security.sh check 192.0.2.10 --port 22
-bash ./vps-security.sh check 2001:db8::10 --port 443 --dnat
-```
-
-输出会列出命中的 ASN、DROP 或手动网段及判定。`EXEMPT` 表示命中了例外，`OUT OF SCOPE` 表示端口不在转发过滤范围内，`RATE LIMITED` 表示取决于近期连接频率。`NO MATCH` 仅表示这套名单没命中。结果根据本地缓存模拟新的 TCP 入站请求，实际访问还取决于当前加载的规则、云防火墙和其他服务。
-
-### 先观察再拦截
-
-**观察模式会暂停本脚本的全部丢包动作，包含手动黑名单和 SSH 限速。** 适合在新主机上评估误封风险。首次安装可用 `bash ./vps-security.sh install --observe`，已安装的主机可离线切换。
-
-```bash
-bash ./vps-security.sh policy --observe
-bash ./vps-security.sh status
-```
-
-观察期间可让正常客户端访问服务，再次查看 `status` 中的 `counter packets`。计数器统计匹配的数据包，同一来源可能多次命中。规则重载后计数清零。模式会在重启、刷新和重装后保留，不会自动恢复拦截。
-
-检查好 SSH、业务来源和白名单后，执行下方命令恢复拦截。若识别到当前 SSH 来源会被封锁，脚本会拒绝切换。请先核对登录来源或从当前 SSH 会话重新安装以更新端口例外。
-
-```bash
-bash ./vps-security.sh policy --enforce
-```
-
-### 离线增删单个地址
-
-`policy` 使用上次成功更新的名单，不访问数据源，也不改变名单更新时间。支持单个 IPv4、IPv6 和 CIDR。先用 `--dry-run` 检查变更，去掉该选项才会立即生效。
-
-```bash
-bash ./vps-security.sh policy --add-allow 192.0.2.10 --add-block 2001:db8:42::/48 --dry-run
-```
-
-| 需要的调整 | 示例命令 |
-| --- | --- |
-| 新增可信来源，保留其他白名单条目 | `bash ./vps-security.sh policy --add-allow 192.0.2.10` |
-| 移除这条白名单 | `bash ./vps-security.sh policy --del-allow 192.0.2.10` |
-| 新增手动拦截网段 | `bash ./vps-security.sh policy --add-block 2001:db8:42::/48` |
-| 移除这条手动拦截 | `bash ./vps-security.sh policy --del-block 2001:db8:42::/48` |
-
-删除时必须写出原条目的完整地址或网段。白名单和自动 SSH 例外优先于黑名单。删除手动拦截后，如果同一地址仍命中其他黑名单，可以再用 `check` 核对。手动增删会保存到本机，后续刷新继续有效。
+默认预览，`--commit` 提交。严格模式确认时才应用受管 sysctl。切回较低等级会尝试撤销本工具设置的内核参数，遇到外部修改时停止。可以用 `harden on`、`harden off` 单独预览，再加 `--commit` 确认。不会改写 SSH 端口、认证方式、账号或 IP 转发配置。限速按来源地址统计每分钟 12 个新 SSH SYN 包，允许突发 10 个，共用 NAT 时请谨慎启用。
 
 ## 名单与更新
 
-[RIPEstat](https://data.stat.ripe.net/docs/data-api/api-endpoints/ris-prefixes) 提供 AS31898 的 BGP 前缀。[Spamhaus DROP](https://www.spamhaus.org/blocklists/do-not-route-or-peer/) 提供高风险 [IPv4](https://www.spamhaus.org/drop/drop_v4.json) 和 [IPv6](https://www.spamhaus.org/drop/drop_v6.json) 网段，涵盖被劫持或用于恶意活动的地址段。使用前请阅读 [DROP 使用条款](https://www.spamhaus.org/blocklists/drop-fair-use-policy/)。
-
-脚本校验并合并前缀后，在独立的 `inet vps_security` 表中应用规则。它保留已有连接、出站回包和本地 IPv6 邻居发现，不清空其他防火墙规则。若网站经 CDN 或外部代理访问，宿主机可能只看到代理地址，请在代理侧按真实访客地址过滤。流量抵达主机前已占用的带宽仍需上游防护。
-
-systemd 每日更新名单，开机时先从本地缓存恢复。安装或刷新时会复用一小时内已保存的 DROP 数据。定时器只更新名单，升级程序时请使用新版本的已校验脚本重新执行 `install`。
-
-| 需求 | 命令 |
-| --- | --- |
-| 立即刷新名单 | `bash ./vps-security.sh refresh` |
-| 关闭 DROP，保留 ASN 规则 | `bash ./vps-security.sh install --no-spamhaus-drop` |
-| 重新开启 DROP | `bash ./vps-security.sh install --spamhaus-drop` |
-| 清除额外 ASN，保留 AS31898 和当前 DROP 开关 | `bash ./vps-security.sh install --asn 31898` |
-| 切换至 Docker 模式 | `bash ./vps-security.sh install --mode docker` |
-| 切换至普通模式并取消转发过滤 | `bash ./vps-security.sh install --mode vps --host-only` |
-
-无参数执行会安装并沿用已保存选项，首次默认 `vps`。切换模式会重置默认转发端口。同一模式重装保留原有选项。**列表参数会整组替换**，传入 `--allow`、`--asn` 或 `--dnat-port` 时应重复指定该组要保留的所有值。`--asn` 可添加其他 ASN，始终包含 AS31898。
-
-## 白名单与端口
-
-自动 SSH 例外只覆盖最近一次安装或应用时识别到的来源和 SSH 端口。固定管理地址可加入手动白名单。请把下面的示例地址替换为自己的可信地址，再运行。
-
 ```bash
-bash ./vps-security.sh install --allow 192.0.2.10 --allow 2001:db8:20::/64
+sudo vps-security check 192.0.2.8 --port 22
+sudo vps-security check 2001:db8::5 --port 443 --dnat
+sudo vps-security list allow add 192.0.2.0/28
+sudo vps-security list allow del 192.0.2.0/28
+sudo vps-security list block add 2001:db8:10::/48
+sudo vps-security ban 192.0.2.42 --for 1h --dry-run
+sudo vps-security ban 192.0.2.42 --for 1h
+sudo vps-security bans
+sudo vps-security unban 192.0.2.42
+sudo vps-security observe on
+sudo vps-security observe off
+sudo vps-security refresh
 ```
 
-手动白名单会跳过本脚本对全部受管端口的封锁和 SSH 限速。其他防火墙仍然生效。运行 `bash ./vps-security.sh install --clear-allow` 可清空手动白名单，保留自动 SSH 例外。
+示例地址仅用于说明。一次只提交一项远程策略变更，重连确认后再改下一项。`check` 解释本机保存的策略对新 TCP 连接的预期决策，不保证外部防火墙放行。手动白名单对所有受管端口生效，自动管理地址仅豁免宿主机 SSH 端口。既有连接、出站回复、回环和必要的 IPv6 邻居发现流量保留。观察模式只记录本工具的命中，不影响其他防火墙。已启用内核加固时请先单独撤销加固再启用观察模式。
 
-两种模式均可自定义 DNAT 转发范围。使用映射前的**宿主机 TCP 端口**。例如同时保护 80、443 和 8443。
+- [RIPEstat](https://stat.ripe.net/docs/data-api/api-endpoints/ris-prefixes.html) 按 ASN 获取 BGP 前缀。可在 TOML 中修改或清空 `asns`。
+- [Spamhaus DROP](https://www.spamhaus.org/blocklists/do-not-route-or-peer/) 分别校验 IPv4 和 IPv6。请遵守[使用条款](https://www.spamhaus.org/blocklists/drop-fair-use-policy/)。同一地址族自动请求至少间隔一小时。
+- [DShield](https://feeds.dshield.org/block.txt) 可选，20 个高风险 IPv4 /24 网络，标注 [CC BY-NC-SA 2.5](https://creativecommons.org/licenses/by-nc-sa/2.5/)。先核对许可，再配置 `dshield = true` 并显式传入 `--accept-dshield`。严格模式也不会自动启用它。
+- 每天自动刷新，失败来源沿用最近有效快照并标记异常。新源必须校验通过。检查发布时间、地址族及覆盖范围。RIPEstat 和 DShield 接受 3 天内的新快照，DROP 接受 7 天内的新快照。覆盖量或聚合前缀数低于一半或超过两倍时暂停替换，人工核实后可执行 `refresh --accept-change`。更新时间见 `health`。
+- 公网流量到达主机前已占用的带宽无法通过本工具恢复。经过 CDN、NAT 或反向代理时，内核可能只能看见代理地址。
 
-```bash
-bash ./vps-security.sh install --mode docker --dnat-port 80 --dnat-port 443 --dnat-port 8443
-```
-
-可选 SSH 限速按来源 IPv4 或 IPv6 地址统计新 TCP SYN 包，速率每分钟 12 个，突发量 10 个。多人共用 NAT 和批量运维时请谨慎启用。把 22 换成实际监听端口。
-
-| 操作 | 命令 |
-| --- | --- |
-| 开启限速 | `bash ./vps-security.sh install --ssh-limit 22` |
-| 关闭限速 | `bash ./vps-security.sh install --no-ssh-limit` |
-
-## 主机加固
-
-可以只使用巡检和加固，无需安装防火墙。需要 Python 3 和管理权限。加固不会调整 SSH 端口、认证方式、登录账号、Docker 配置或 IP 转发。
+## 策略与迁移
 
 ```bash
-bash ./vps-security.sh audit
-bash ./vps-security.sh harden
+umask 077
+vps-security template > example.toml
+sudo vps-security export > policy.toml
+sudo vps-security plan policy.toml
+sudo --preserve-env=SSH_CONNECTION vps-security apply policy.toml --commit
+sudo vps-security history
+sudo vps-security revert 1
+sudo vps-security revert 1 --commit
 ```
 
-`harden` 和 `rollback` 默认只预演，`--dry-run` 可强制预演。脚本跳过缺失的参数，保留更高的现有值。需要内核日志或地址信息的监控、调试工具可能受影响。
+`import` 是 `apply` 的同义命令。已提交状态保存在 SQLite。TOML 是可编辑的声明式导入和导出格式。未知字段直接报错，遗漏字段按默认值填充。`export` 不包含 Telegram 凭据、SSH 管理地址、动态封禁、日志或原始规则，导出的手动名单仍需保密。远程导入时按检测到的新连接重新设置管理员地址及本机端口，`rotate` 可以单独更换管理来源。策略历史最多保存 5 份，不含动态封禁。回退需替换示例编号并确认。
 
-| 范围 | 最低目标值 |
-| --- | --- |
-| [文件系统](https://docs.kernel.org/admin-guide/sysctl/fs.html) | `fs.protected_hardlinks`、`fs.protected_symlinks`、`fs.protected_fifos`、`fs.protected_regular` 均为 1 |
-| [内核](https://docs.kernel.org/admin-guide/sysctl/kernel.html) | `kernel.dmesg_restrict=1`、`kernel.kptr_restrict=2`、`kernel.randomize_va_space=2` |
-| [网络](https://docs.kernel.org/networking/ip-sysctl.html) | `net.ipv4.tcp_syncookies=1`、`net.ipv4.icmp_echo_ignore_broadcasts=1` |
+Docker 和 Podman 模式仅附加对经过 DNAT 的原始 TCP 目标端口的过滤，默认 80、443，也会覆盖相同端口的其他 DNAT 服务。修改 `ports` 即可指定范围。host 模式需要 `ports = []`。用户态代理、rootless 转发和不经 DNAT 的 IPv6 直路由需要按实际入口验证。程序不修改容器引擎的配置或规则表。
 
-确认预演结果后再应用。若有改动，请保存输出中的 `Rollback snapshot` 编号。脚本会先保存快照，再写入并核对参数，持久化到 `/etc/sysctl.d/99-vps-security.conf`。
+## SSH 防护
+
+`guard = true` 时内置监听器基于 journal 中 OpenSSH 的认证事件工作。10 分钟内连续累计至少 5 条匹配的失败日志触发 SSH 专用封禁。按近 31 天的记录，依次封禁 1 小时、6 小时、1 天、7 天、30 天。日志匹配次数与登录会话次数可能不同。`ipv6_prefix` 默认 128，可设为 64 到 128，范围越大越容易影响共享用户。信任例外只针对自动封禁，不会解除基础名单或 SSH 限速。
 
 ```bash
-bash ./vps-security.sh harden --confirm VPS-HOST-HARDEN
+sudo vps-security trust 192.0.2.10 --for 6h
+sudo vps-security trust 192.0.2.10 --revoke
+sudo vps-security unban 192.0.2.42 --auto
 ```
 
-需要回滚时，用包含 `vps-` 前缀的完整编号替换 `SNAPSHOT_ID`，先预演。
+临时期限支持整数 s、m、h、d，范围 1 秒至 30 天。自动封禁与手动封禁互相独立。观察、封禁和信任信息保存在本机，过期时间以 UTC 时间戳为准。保持系统时钟同步。
+
+## 巡检和通知
 
 ```bash
-bash ./vps-security.sh rollback SNAPSHOT_ID
+sudo vps-security audit
+sudo vps-security audit --record
+sudo vps-security telegram enable
+sudo vps-security telegram status
+sudo vps-security telegram test
+sudo vps-security telegram disable
 ```
 
-确认后执行回滚。如果配置或参数与快照记录冲突，脚本会停止，避免覆盖其他改动。
+`audit --record` 仅在已确认主机可信时执行。后续比较账号、SSH 授权密钥、sudo、系统服务、定时任务、监听端口和关键配置的变化。巡检还显示磁盘、负载、内存、权限、近期登录及可用更新线索。数据来自有限的本机文件和缓存，无法证明系统没有入侵。评分按可用检查项等权计算，未知项不计入分母。敏感本地输出请勿公开。
+
+UTC 日报保留当天及最近 30 个有数据的日期。拦截量统计包数，观察模式记录命中，日志缺失、重启或采样跨日会造成偏差。事件记录按 31 天和最近 50,000 条限制清理。默认不外发。Telegram 在交互终端输入 Chat ID 和隐藏的令牌，保存于 `/etc/vps-security/telegram.json`，模式 0600。`test` 会真实发消息。推送仅含分类和统计，失败消息本地重试最多 48 小时，同类通知冷却一小时。`disable` 清除凭据和队列。
+
+## 诊断和恢复
 
 ```bash
-bash ./vps-security.sh rollback SNAPSHOT_ID --confirm VPS-HOST-ROLLBACK
+sudo vps-security health
+sudo vps-security health --repair
+sudo journalctl -u vps-security-monitor -u vps-security-refresh -n 50 --no-pager
+sudo nft list table inet vps_guard
 ```
 
-## 排查与卸载
+只管理 `inet vps_guard`。单 IP 更新由 Rust 通过 NETLINK_NETFILTER 操作。静态集合批量增量替换，结构变更使用 `nft -c` 检查后原子提交，按 JSON 读取状态。自愈开关 `heal` 默认关闭。开启后，表完全缺失且无其他活动防火墙管理器冲突时，监控最多每小时自动尝试一次。外部修改规则或同名表冲突时停止覆盖。`health --repair` 可从经过校验的副本恢复损坏的活动记录、重建缺失表或同步动态集合。磁盘故障、数据库文件整体损坏及 root 篡改需从可信备份恢复。
 
-| 情况 | 建议 |
-| --- | --- |
-| 下载或校验失败 | 首次安装不加载部分名单，刷新遇到异常来源时尽可能保留该来源的已验证版本。检查网络、系统时间、CA 证书和软件源 |
-| 有缓存但规则表丢失 | `bash ./vps-security.sh restore` 从上次成功的缓存离线恢复 |
-| 自动更新异常 | `sudo journalctl -u vps-security-refresh.service -n 30 --no-pager` 查看日志 |
-| 无法使用 nftables | 确认服务商允许管理防火墙，检查内核和 `CAP_NET_ADMIN` 权限 |
-| 误拦截需要紧急撤销 | 在保留的 SSH 会话或云控制台执行下方卸载命令 |
+后台包含开机恢复、确认期限检查、SSH journal 监听、每分钟监控和每日刷新。HTTP 子进程以非特权 UID/GID 65534 运行，下载时不持有防火墙写锁。受管程序位于 `/usr/local/sbin/vps-security`，状态在 `/var/lib/vps-guard`，内核设置写入 `/etc/sysctl.d/94-vps-security.conf`。不会开启额外监听端口。
 
 ```bash
-bash ./vps-security.sh remove
+sudo vps-security update v2.0.0
+sudo vps-security rollback
+sudo vps-security uninstall --confirm
 ```
 
-`remove` 移除本程序的规则表、缓存和 systemd 单元，保留主机加固设置、快照、依赖包和下载的脚本文件。快照保存在 `/var/lib/vps-security/`。如需撤销主机加固，请使用 `rollback`。
+`update` 仅适用于已发布的 v2 标签，要求 root 环境的 GitHub CLI 能下载发布附件并验证构建来源。`rollback` 恢复上次保存的二进制，策略使用 `revert`。卸载移除程序、受管服务和规则、通知凭据，尝试撤销受管内核设置，保留本机数据库。卸载时加 `--purge` 会清除数据库和状态快照。请先解决待确认的变更。
 
-## 测试
+## 开发与测试
 
-离线测试可在源码目录执行 `python3 -I tests/test_security.py`。真实 nftables 测试需要专用的隔离容器，日常使用不要在生产机上直接运行容器测试脚本。外部接口使用模拟数据。
+```bash
+cargo fmt --all --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+cargo build --release --locked
+sudo bash tests/traffic.sh target/release/vps-security
+```
 
-GitHub Actions 在 Debian、Ubuntu 和 openSUSE Leap 的隔离容器内使用模拟数据测试双栈名单处理、白名单、真实 nftables 规则加载、更新失败保护、离线恢复和卸载。加固测试写入临时目录。容器共享宿主机内核。具体版本和测试结果见 [CI 记录](https://github.com/baispig/vps-security/actions/workflows/ci.yml)。
+流量测试依赖 Bash、iproute2、nftables、util-linux、procps 和 netcat-openbsd，在临时的网络和挂载命名空间内使用文档地址及基准测试网段。`tests/container.sh` 只在一次性容器中运行。不要将宿主机网络命名空间或状态目录挂入容器。
+
+[CI](.github/workflows/ci.yml) 在 v2、main 和 PR 运行格式检查、Clippy、单元测试、RustSec 审计、原生双架构 musl 构建、内核和流量测试、七个发行版容器测试。容器共享宿主内核，不能替代真实系统的开机和管理连接测试。[发布工作流](.github/workflows/release.yml) 仅匹配 v2 版本标签，复用 CI 产物并生成 SPDX SBOM、校验文件和 GitHub 构建来源证明。构建来源证明用于核对源码和工作流，不代表软件没有缺陷。
