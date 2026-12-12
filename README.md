@@ -2,27 +2,59 @@
 
 给 Linux VPS 使用的独立入站防护工具。默认拦截 Oracle AS31898 和 Spamhaus DROP 双栈名单。支持 Debian、Ubuntu 和 openSUSE 的 AMD64、ARM64 主机。
 
-## 一键安装
+## 正式版一键安装
 
-在有 systemd 和 nftables 管理权限的 VPS 上使用 Bash。root 或有 sudo 权限的普通账号均可。**只需 curl，无需 GitHub 账号、令牌或 gh。** 缺少 nftables 时会通过 apt 或 zypper 补装。
+使用 Bash 和 curl，支持 root 或有 sudo 权限的账号。**不用安装 gh，不用登录 GitHub。** 需要 systemd 和防火墙管理权限，缺少 nftables 时自动补装。
 
-**先保留当前 SSH 窗口。** 默认立即试用本机入站拦截，120 秒内未确认会自动回滚。AS31898 也有正常用户。业务、代理或监控可能经过该网络时，请先用下面的观察模式。已安装旧主版本的主机请先备份并用原版本卸载，没有自动迁移。
+**先保留当前 SSH 窗口。** 下方命令立即试用本机入站拦截。若正常用户、代理或监控经过 AS31898，请先选观察模式。旧主版本需先备份并卸载。
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/baispig/vps-security/cf6bbcf24b638ecdbecc4402a217ae145081e5db/scripts/install.sh | bash
 ```
 
-**安装后只需确认一次。** 新建一个独立 SSH 连接，把终端输出的整行 `confirm … && … health` 命令复制到新窗口执行，命令里已带本次确认码。看到 `"ok":true` 和 `"firewall":"enforce"` 表示拦截已生效，`"observe"` 表示仅观察。丢失确认码时重跑安装命令即可查看剩余时间，不会重置倒计时。
+**120 秒内只需确认一次。** 新建一个独立 SSH 连接，把安装器输出的整行 `confirm … && … health` 命令复制到新窗口执行。命令已带本次确认码，超时自动回滚。
 
-| 你想做什么 | 怎么操作 |
+- 健康检查显示 **防火墙　执行拦截**、**ok　是**，表示规则已生效。`仅观察` 只统计命中。
+- 找不到确认码时，重跑上面的命令可以查看剩余时间，不会延长倒计时。若已超时且首次初始化已回滚，重跑会重新初始化。
+
+<details>
+<summary>更多可复制命令 · 只观察、Docker、Podman、环境检查</summary>
+
+首次安装时任选一条。观察模式只统计，确认后可用 `sudo vps-security observe off` 切换到实际拦截。
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/baispig/vps-security/cf6bbcf24b638ecdbecc4402a217ae145081e5db/scripts/install.sh | bash -s -- --observe
+```
+
+Docker 和 Podman 模式在本机入站基础上额外覆盖 TCP DNAT 80、443。按实际使用的容器引擎选择，可在末尾加 `--observe`。
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/baispig/vps-security/cf6bbcf24b638ecdbecc4402a217ae145081e5db/scripts/install.sh | bash -s -- --mode docker
+```
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/baispig/vps-security/cf6bbcf24b638ecdbecc4402a217ae145081e5db/scripts/install.sh | bash -s -- --mode podman
+```
+
+只检查基础环境，不安装。把 `--check` 改成 `--help` 可查看全部选项。
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/baispig/vps-security/cf6bbcf24b638ecdbecc4402a217ae145081e5db/scripts/install.sh | bash -s -- --check
+```
+
+</details>
+
+### 安装后常用命令
+
+| 操作 | 命令 |
 | --- | --- |
-| 先观察，不拦截 | 将安装命令末尾的 `\| bash` 换成 `\| bash -s -- --observe` |
-| 保护 Docker / Podman | 换成 `\| bash -s -- --mode docker` 或 `\| bash -s -- --mode podman`，默认额外覆盖 TCP DNAT 80、443 |
-| 查看当前状态和管理菜单 | `sudo vps-security status` 或 `sudo vps-security menu` |
-| 撤销待确认的规则 | 原窗口运行 `sudo vps-security cancel` |
-| 从观察切到实际拦截 | `sudo vps-security observe off`，新建 SSH 连接确认本次变更 |
-| 检查环境，不安装 | 换成 `\| bash -s -- --check` |
-| 查看全部安装选项 | 换成 `\| bash -s -- --help` |
+| 打开管理菜单 | `sudo vps-security menu` |
+| 查看当前状态或找回确认码 | `sudo vps-security status` |
+| 核对实际规则与名单 | `sudo vps-security health` |
+| 撤销待确认变更 | 原窗口运行 `sudo vps-security cancel` |
+| 从观察切到实际拦截 | `sudo vps-security observe off` |
+
+后续远程变更如果显示 `pending` 和 `confirmation_code`，请重新建立 SSH 连接，执行 `sudo vps-security confirm 本次确认码`，把最后一项换成实际 12 位码。
 
 root 可省略 `sudo`。如果系统找不到命令，请用完整路径 `/usr/local/sbin/vps-security`。再次运行安装器会保留已有配置，初始化参数只在首次配置时生效。
 
@@ -82,13 +114,10 @@ sudo --preserve-env=SSH_CONNECTION /usr/local/sbin/vps-security init --mode host
 
 三种预设均进入拦截模式。观察模式、单独加固等调整使用 `custom`。观察模式与加固互斥。限速按来源限制新 SSH SYN，每分钟 12 个，允许突发 10 个。多人共用 NAT 时应谨慎。
 
-```bash
-sudo vps-security menu
-sudo vps-security profile strict
-sudo vps-security profile strict --commit
-sudo vps-security harden on
-sudo vps-security harden on --commit
-```
+| 操作 | 先预览 | 核对后应用 |
+| --- | --- | --- |
+| 切到严格模式 | `sudo vps-security profile strict` | `sudo vps-security profile strict --commit` |
+| 单独开启内核加固 | `sudo vps-security harden on` | `sudo vps-security harden on --commit` |
 
 以上变更按需单独执行。加固在提交时提高受管 sysctl 基线，覆盖链接和特殊文件保护、ASLR、内核指针及日志访问、SYN cookies 和广播回显。撤销时仅恢复本工具管理的值，发现外部修改会停止。无需变更 SSH 密钥、账号或 IP 转发。
 
@@ -127,6 +156,8 @@ sudo --preserve-env=SSH_CONNECTION vps-security apply policy.toml --commit --dig
 - [DShield](https://feeds.dshield.org/block.txt) 为可选的 20 个 IPv4 /24。先核对 [CC BY-NC-SA 2.5](https://creativecommons.org/licenses/by-nc-sa/2.5/)，再设置 `dshield = true`，首次启用时在提交命令中加入 `--accept-dshield`。
 - 每日刷新。在线请求由降权子进程发送。检查发布时间、缓存年龄、地址族、前缀和总量，拒绝发布时间倒退。DROP 发布时间上限 7 天，其他来源 3 天，缓存抓取时间上限 48 小时。单源最多 20 万条，合计 30 万条。部分失败可用有效快照并标记异常，全部失败保留原规则。
 - 聚合段数变化过大，或同族地址交集不足两版中较大覆盖量的一半时，刷新暂停。用 `sudo vps-security candidate AS31898` 检查对应来源的 CIDR 增删及摘要，核对全部异常来源后运行 `sudo vps-security refresh --approve <刷新返回的整体摘要>`。候选变化或起始版本改变需重新检查。
+
+以下是独立的操作示例，按需逐条执行。示例 IP 需换成实际地址。
 
 ```bash
 sudo vps-security list allow add 192.0.2.10
@@ -171,7 +202,7 @@ sudo vps-security --json health
 
 ### 更新、回退和卸载
 
-`sudo vps-security update v3.x.y` 中填入更高的正式版本。执行用户的 GitHub CLI 必须具备读取公开发布和验证构建证明的能力。`sudo vps-security rollback` 显式换回已保存且通过校验的上一套程序与服务文件。策略回退请使用 `revert`。
+安装命令不会替换已装版本。程序内的 `sudo vps-security update v3.x.y` 用于升级到更高的正式版，目前仍要求执行用户的 GitHub CLI 已登录并支持构建证明验证。`sudo vps-security rollback` 显式换回已保存且通过校验的上一套程序与服务文件。策略回退请使用 `revert`。
 
 `sudo vps-security uninstall --confirm` 恢复受管设置并撤销本工具的防护，保留本地历史。若想同时删除本地数据库，首次卸载时加 `--purge`，此操作无法撤销。卸载前确认或取消暂存策略，发现外部文件冲突时先核对归属。
 
