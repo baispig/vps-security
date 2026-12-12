@@ -11,7 +11,7 @@ sha_x86_64=36ef30d7d9a223578ebee418faa578a6b5f06f32c11764a2197564777f896f0f
 sha_aarch64=303e1634c624f633ddeadf6bfdbada1c4b769a130295399413b6b4cf0a2f4415
 bin=/usr/local/sbin/vps-security
 tmp='' stage='' prefix='' mode=host port='' binary=''
-observe=0 offline=0 heal=0 verify=0 check=0
+observe=0 offline=0 heal=0 verify=0 check=0 mode_set=0 upgrade=0
 
 usage() {
   cat <<'HELP'
@@ -26,7 +26,7 @@ VPS Security 安装助手
   --heal                    允许监控在满足条件时恢复丢失的表
   --verify                  额外核验 GitHub 构建证明，需已登录的新版 gh
   --help                    显示此帮助
-重复运行保留已有策略，不升级或降级。请保留原 SSH 窗口和云控制台。
+重复运行保留已有策略。新版安装器可识别并升级官方 v3.0.0，不覆盖未知文件。请保留原 SSH 窗口和云控制台。
 HELP
 }
 die() { printf '安装停止 · %s\n' "$*" >&2; exit 1; }
@@ -74,7 +74,17 @@ platform() {
     die "$bin 路径异常，未覆盖。"
   fi
   if [[ -f $bin ]]; then
-    digest "$bin" || die "已有其他版本或不同内容的 $bin。已保留原文件，请先核对来源和版本。"
+    if ! digest "$bin"; then
+      local old
+      old=$(sha256sum -- "$bin")
+      case "$arch:${old%% *}" in
+        x86_64:36ef30d7d9a223578ebee418faa578a6b5f06f32c11764a2197564777f896f0f|aarch64:303e1634c624f633ddeadf6bfdbada1c4b769a130295399413b6b4cf0a2f4415)
+          [[ $tag != v3.0.0 ]] || die "版本或架构不匹配。"
+          upgrade=1
+          ;;
+        *) die "已有其他版本或不同内容的 $bin。请核对来源，已安装新版可运行 ${prefix}$bin update。" ;;
+      esac
+    fi
     [[ -x $bin ]] || die "$bin 没有执行权限，请先检查文件权限。"
   elif [[ -z $binary ]]; then
     command -v curl >/dev/null || die '缺少 curl。请安装 curl 和 ca-certificates 后重试。'
@@ -149,7 +159,21 @@ show_scope() {
   [[ $data =~ \"ssh\":([0-9]+) ]] || return 0
   ssh_port=${BASH_REMATCH[1]}
   printf '当前模式 %s · SSH 端口 %s\n' "$kind" "$ssh_port"
-  if [[ $data == *'"feed_count":0'* ]]; then echo '注意：未启用在线名单。'; fi
+  if [[ $data == *'"feed_count":0'* ]]; then
+    echo '未启用在线名单，AS31898 和 DROP 均未加载。'
+    if [[ $tag != v3.0.0 ]]; then printf '预览恢复来源  %s%s online\n' "$prefix" "$bin"; fi
+  fi
+  if (( mode_set )) && [[ $mode != "$kind" ]]; then
+    printf '保留 %s 模式，未按 %s 重新配置。\n' "$kind" "$mode"
+    if [[ $tag != v3.0.0 ]]; then printf '预览切换范围  %s%s scope %s\n' "$prefix" "$bin" "$mode"; fi
+  fi
+  if [[ $kind == host ]]; then echo '本机入站模式，未覆盖容器 DNAT 转发。'; fi
+  if (( observe )) && [[ $data != *'"firewall":"observe"'* ]]; then
+    printf '当前没有切换到观察模式。切换请用  %s%s observe on\n' "$prefix" "$bin"
+  fi
+  if [[ -n $port && $port != "$ssh_port" ]]; then echo "保留已有 SSH 端口，未改为 $port。"; fi
+  if (( heal )) && [[ $data != *'"heal":true'* ]]; then echo '原有自动修复设置未改变。'; fi
+  if (( offline )) && [[ $data != *'"feed_count":0'* ]]; then echo '原有在线来源未关闭。'; fi
 }
 show_pending() {
   local data=$1 code deadline seconds
@@ -191,6 +215,7 @@ main() {
         shift ;;
       --mode)
         mode=${2:-}
+        mode_set=1
         case "$mode" in host|docker|podman|auto) ;; *) die '请指定 --mode host、docker、podman 或 auto。' ;; esac
         shift ;;
       --ssh-port)
@@ -203,24 +228,47 @@ main() {
   done
   platform
   printf 'VPS Security %s · %s\n' "$tag" "$arch"
+  local suggested=host
+  if [[ -S /run/docker.sock ]]; then suggested=docker
+  elif [[ -S /run/podman/podman.sock ]]; then suggested=podman; fi
+  if [[ $mode == auto ]]; then mode=$suggested; fi
+  if [[ $suggested != host && $mode == host ]]; then
+    printf '检测到 %s，默认只防护本机。首次安装可指定 --mode %s。\n' "$suggested" "$suggested"
+  fi
+  if systemctl is-active --quiet firewalld.service || systemctl is-active --quiet ufw.service; then
+    echo '检测到其他防火墙服务。保留现有服务，请核对入站范围。'
+  fi
   if (( check )); then
     if (( verify )); then die '--check 只做本地检查。请单独使用 --verify 核验来源。'; fi
-    if [[ -f $bin ]]; then echo '本机已安装相同版本。'
+    if (( upgrade )); then echo '检测到可升级的官方 v3.0.0。'
+    elif [[ -f $bin ]]; then echo '本机已安装相同版本。'
     elif [[ -n $binary ]]; then digest "$binary" || die '本地文件 SHA-256 不符。'; echo '本地程序校验通过。'
-    else echo '本机可下载对应架构的程序。'; fi
+    else echo '架构受支持，尚未测试网络或下载。'; fi
     if ! command -v nft >/dev/null; then echo '正式安装时会补装 nftables。'; fi
     echo '基础检查完成，未验证内核权限，未修改系统。'
     return
+  fi
+  if (( upgrade )); then
+    printf '升级 v3.0.0 到 %s，保留现有策略和上一版程序。\n' "$tag"
+    tmp=$(mktemp -d)
+    trap cleanup EXIT
+    download
+    dependencies
+    deploy
   fi
   if [[ -f $bin ]]; then
     if (( verify )); then provenance "$bin"; fi
     status
     if [[ $state == *'"configured":true'* ]]; then
-      echo '已安装。保留原配置，未下载、重装或重启服务。'
+      if (( ! upgrade )); then echo '已安装。保留原配置，未下载、重装或重启服务。'; fi
       if [[ $state == *'"confirmation_code":"'* ]]; then show_pending "$state"; return; fi
+      if ! as_root "$bin" --json health >/dev/null; then
+        as_root "$bin" health || true
+        die "防护核验未通过，保留现有配置。请检查上方异常或运行 ${prefix}$bin health。"
+      fi
       case "$state" in
         *'"firewall":"observe"'*) printf '当前仅观察。开启拦截请运行 %s%s observe off\n' "$prefix" "$bin" ;;
-        *'"firewall":"enforce"'*) echo '当前执行拦截规则。' ;;
+        *'"firewall":"enforce"'*) echo '当前规则已核验，处于拦截模式。' ;;
         *) die "防火墙状态异常。请先运行 ${prefix}$bin health。" ;;
       esac
       printf '管理菜单  %s%s menu\n健康检查  %s%s health\n' "$prefix" "$bin" "$prefix" "$bin"

@@ -45,12 +45,13 @@ results["remove"] = stats([invoke("list", "block", "del", f"2001:db8:ff::{i*2:x}
 times = []
 checks = 0
 while len(times) < 200:
-    p = subprocess.Popen([app, "--json", "health"], stdout=subprocess.DEVNULL)
+    p = subprocess.Popen([app, "--json", "health"], stdout=subprocess.PIPE)
     try:
         while p.poll() is None and len(times) < 200:
             times.append(invoke("ban", f"192.0.2.{len(times)+1}", "--for", "1h"))
     finally:
-        assert p.wait() == 0
+        result = p.communicate()[0]
+        assert p.returncode == 0, (p.returncode, result)
     checks += 1
 results["concurrent_ban"] = stats(times)
 results["checks"] = checks

@@ -15,7 +15,7 @@ fn units() -> Vec<(String, String)> {
     for (name, cmd) in [
         ("boot", "boot"),
         ("recovery", "tick"),
-        ("refresh", "refresh"),
+        ("refresh", "refresh --scheduled"),
         ("monitor", "monitor"),
         ("journal", "listen"),
     ] {
@@ -84,7 +84,7 @@ fn units() -> Vec<(String, String)> {
         ),
         (
             "refresh",
-            "OnCalendar=daily\nPersistent=true\nRandomizedDelaySec=10min",
+            "OnBootSec=2min\nOnUnitActiveSec=5min\nRandomizedDelaySec=30s",
         ),
     ] {
         files.push((format!("{name}.timer"),format!("{MARK}[Unit]\nDescription=VPS Security {name}\n[Timer]\n{spec}\n[Install]\nWantedBy=timers.target\n")));
@@ -146,13 +146,17 @@ fn deploy(bytes: &[u8], defs: &Units) -> Result<()> {
         let u = unit(f);
         ctl(&["enable", &u])?;
         if f != "boot.service" {
+            // A failed deployment may need immediate recovery even if repeated
+            // admin-initiated switches reached the unit's start limit. Only
+            // reset our own unit during an explicit deployment.
+            ctl(&["reset-failed", &u])?;
             ctl(&["restart", &u])?;
             ctl(&["is-active", "--quiet", &u])?
         }
     }
     Ok(())
 }
-pub fn install(db: &Db, rollback: bool) -> Result<Value> {
+pub fn install(db: &Db, rollback: bool, expected: Option<&str>) -> Result<Value> {
     ensure!(
         Path::new("/run/systemd/system").exists(),
         "systemd required for installation"
@@ -181,6 +185,12 @@ pub fn install(db: &Db, rollback: bool) -> Result<Value> {
     } else {
         None
     };
+    if let Some(expected) = expected {
+        ensure!(
+            old.as_ref().is_some_and(|b| hash(b) == expected),
+            "升级期间版本已改变，未替换"
+        );
+    }
     if rollback {
         ensure!(
             db.get::<String>("previous")?.as_ref() == Some(&hash(&bytes)),
@@ -197,6 +207,18 @@ pub fn install(db: &Db, rollback: bool) -> Result<Value> {
     let result = (|| -> Result<()> {
         deploy(&bytes, &target)?;
         let changed = old.as_ref().is_some_and(|d| d != &bytes);
+        if changed && db.has("active")? && !rollback {
+            // Already under the writer lock. Check the deployed program before
+            // committing its identity. A failure redeploys the old units below.
+            let s = db.state()?;
+            ensure!(
+                matches!(firewall::status(&s)?, "observe" | "enforce")
+                    && firewall::timed_matches(&db.bans()?)?
+                    && db.index_matches(&s)?
+                    && db.mirror_data()? == serde_json::to_vec(&s)?,
+                "升级后核验失败，恢复原程序和服务"
+            );
+        }
         if changed {
             atomic(OLD, old.as_deref().context("missing predecessor")?, 0o600)?;
         }
@@ -321,94 +343,6 @@ pub fn uninstall(db: &Db, purge: bool) -> Result<Value> {
         }
     }
     Ok(json!({"removed":true,"data_retained":!purge}))
-}
-pub fn update(tag: &str) -> Result<Value> {
-    ensure!(
-        regex::Regex::new(r"^v3\.[0-9]+\.[0-9]+$")?.is_match(tag),
-        "expected v3.x.y"
-    );
-    let version = |s: &str| {
-        s.split('.')
-            .map(str::parse::<u64>)
-            .collect::<std::result::Result<Vec<_>, _>>()
-    };
-    ensure!(
-        version(&tag[1..])? > version(env!("CARGO_PKG_VERSION"))?,
-        "update requires a newer release; use rollback for explicit reversal"
-    );
-    let arch = std::env::consts::ARCH;
-    let asset = format!("vps-security-{arch}-linux-musl");
-    // Keep each update private until the exact file verified by gh has run.
-    // Parallel update commands must not replace one another's downloads.
-    let staging = format!("{ROOT}/update-{}-{}", std::process::id(), now());
-    let path = format!("{staging}/{asset}");
-    let repo = "baispig/vps-security";
-    let run = |args: &[&str]| -> Result<()> {
-        ensure!(
-            Command::new("gh").args(args).status()?.success(),
-            "GitHub verification or download failed"
-        );
-        Ok(())
-    };
-    ensure!(
-        capture(
-            "gh",
-            &[
-                "api",
-                &format!("repos/{repo}/releases/tags/{tag}"),
-                "--jq",
-                ".immutable and (.draft|not) and (.prerelease|not)"
-            ]
-        )
-        .is_some_and(|s| s.trim() == "true"),
-        "immutable stable release required"
-    );
-    let commit = capture(
-        "gh",
-        &[
-            "api",
-            &format!("repos/{repo}/commits/{tag}"),
-            "--jq",
-            ".sha",
-        ],
-    )
-    .context("cannot resolve release commit")?;
-    let commit = commit.trim();
-    ensure!(
-        commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit()),
-        "invalid release commit"
-    );
-    fs::create_dir(&staging)?;
-    let result = (|| -> Result<Value> {
-        run(&[
-            "release", "download", tag, "--repo", repo, "-p", &asset, "--dir", &staging,
-        ])?;
-        run(&[
-            "attestation",
-            "verify",
-            &path,
-            "--repo",
-            repo,
-            "--signer-workflow",
-            "baispig/vps-security/.github/workflows/release.yml",
-            "--source-digest",
-            commit,
-            "--source-ref",
-            &format!("refs/tags/{tag}"),
-        ])?;
-        fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
-        ensure!(
-            capture(&path, &["--version"])
-                .is_some_and(|s| s.trim() == format!("vps-security {}", &tag[1..])),
-            "unexpected version"
-        );
-        let status = Command::new(&path).arg("install").status()?;
-        ensure!(status.success(), "upgrade failed");
-        Ok(json!({"updated":tag}))
-    })();
-    let _ = fs::remove_file(&path);
-    let _ = fs::remove_dir(staging);
-    result
 }
 #[test]
 fn service_scope() {

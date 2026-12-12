@@ -70,6 +70,30 @@ fn update_only(a: &Policy, b: &Policy) -> bool {
     x.language.clone_from(&b.language);
     x == *b
 }
+// Only permit an immediate remote commit for a monotone, narrowly scoped
+// list edit. Entire policy, including the SSH exemption, must otherwise match.
+fn needs_probe(old: Option<&State>, p: &Policy) -> bool {
+    let Some(prior) = old else { return true };
+    let prev = &prior.policy;
+    if !update_only(prev, p)
+        || prev.sources() != p.sources()
+        || prev.heal != p.heal
+        || prev.language != p.language
+    {
+        return true;
+    }
+    let single = |n: &IpNet| n.network() == n.broadcast();
+    let subset = |a: &[IpNet], b: &[IpNet]| a.iter().all(|n| b.binary_search(n).is_ok());
+    !(subset(&prev.allow, &p.allow)
+        && subset(&p.block, &prev.block)
+        && p.allow
+            .iter()
+            .all(|n| single(n) || prev.allow.binary_search(n).is_ok())
+        && prev
+            .block
+            .iter()
+            .all(|n| single(n) || p.block.binary_search(n).is_ok()))
+}
 pub fn preview(old: Option<&State>, new: &Policy) -> Result<Value> {
     new.validate()?;
     let a = serde_json::to_value(old.map(|s| &s.policy))?;
@@ -77,11 +101,28 @@ pub fn preview(old: Option<&State>, new: &Policy) -> Result<Value> {
     let mut changed = serde_json::Map::new();
     for (k, v) in b.as_object().context("policy")? {
         if &a[k] != v {
+            if let Some(prev) = old
+                && matches!(k.as_str(), "allow" | "block")
+            {
+                let (x, y) = if k == "allow" {
+                    (&prev.policy.allow, &new.allow)
+                } else {
+                    (&prev.policy.block, &new.block)
+                };
+                let diff = |from: &[IpNet], to: &[IpNet]| {
+                    from.iter()
+                        .filter(|n| to.binary_search(n).is_err())
+                        .copied()
+                        .collect::<Vec<_>>()
+                };
+                changed.insert(k.clone(), json!({"added":diff(y,x),"removed":diff(x,y)}));
+                continue;
+            }
             changed.insert(k.clone(), json!({"before":a[k],"after":v}));
         }
     }
     Ok(
-        json!({"base_generation":old.map_or(0,|s|s.generation),"policy_digest":new.digest(old.map_or(0,|s|s.generation))?,"changes":changed,"sources":new.sources(),"remote_confirmation":peer().is_some()||session().is_some(),"apply":false}),
+        json!({"base_generation":old.map_or(0,|s|s.generation),"policy_digest":new.digest(old.map_or(0,|s|s.generation))?,"changes":changed,"sources":new.sources(),"remote_confirmation":(peer().is_some()||session().is_some()) && needs_probe(old,new),"apply":false}),
     )
 }
 pub fn stage(db: &Db, mut next: State, base: u64, background: bool, safe: bool) -> Result<Value> {
@@ -131,7 +172,12 @@ pub fn stage(db: &Db, mut next: State, base: u64, background: bool, safe: bool) 
         )
     }
     let remote = session().is_some() || peer().is_some();
-    let wait = remote || safe;
+    let wait = safe
+        || (remote
+            && (!live
+                || !next.stale.is_empty()
+                || old.as_ref().is_none_or(|p| p.feeds != next.feeds)
+                || needs_probe(old.as_ref(), &next.policy)));
     if wait {
         ensure!(active_watcher(), "start the recovery watcher first")
     }
@@ -332,6 +378,30 @@ pub fn finish(db: &Db, action: &str, code: Option<&str>) -> Result<Value> {
     Ok(Value::Null)
 }
 pub fn health(db: &Db, repair: bool, automatic: bool) -> Result<Value> {
+    let assessed = inspect(db, repair, automatic);
+    if !db.has("pending")?
+        && let Ok(h) = db.head()
+    {
+        let (g, ok, issues) = match &assessed {
+            Ok(doc) => (
+                doc["generation"].clone(),
+                doc["ok"].clone(),
+                doc["issues"].clone(),
+            ),
+            Err(_) => (
+                json!(h.generation),
+                json!(false),
+                json!(["inspection failed"]),
+            ),
+        };
+        db.set(
+            "last-check",
+            &json!({"at":now(),"boot_id":boot()?,"generation":g,"ok":ok,"issues":issues}),
+        )?;
+    }
+    assessed
+}
+fn inspect(db: &Db, repair: bool, automatic: bool) -> Result<Value> {
     // Deep inspections run without the mutation lock. Recheck the revision under
     // lock only if a write is needed. A racing writer invalidates this observation.
     ready(db)?;
@@ -473,4 +543,21 @@ fn safe_delta() {
     assert!(update_only(&a, &b));
     b.guard = true;
     assert!(!update_only(&a, &b));
+}
+
+#[test]
+fn remote_probe_preserves_access() {
+    let mut old = State::default();
+    let mut new = old.policy.clone();
+    new.allow.push(net("192.0.2.2").unwrap());
+    assert!(!needs_probe(Some(&old), &new));
+    new.allow[0] = net("192.0.2.0/24").unwrap();
+    assert!(needs_probe(Some(&old), &new));
+    new = old.policy.clone();
+    new.block.push(net("192.0.2.3").unwrap());
+    assert!(needs_probe(Some(&old), &new));
+    old.policy = new;
+    assert!(!needs_probe(Some(&old), &Policy::default()));
+    old.policy.observe = true;
+    assert!(needs_probe(Some(&old), &Policy::default()));
 }

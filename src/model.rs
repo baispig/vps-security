@@ -281,7 +281,27 @@ pub fn explain(s: &State, bans: &[Ban], ip: IpAddr, port: u16, forward: bool) ->
     } else {
         "no-match"
     };
-    json!({"new_tcp":reason,"source":ip,"matching_feeds":sources,"observe":p.observe,"forward":forward,"port":port})
+    let matching = |nets: &[IpNet]| {
+        nets.iter()
+            .filter(|n| n.contains(&ip))
+            .copied()
+            .collect::<Vec<_>>()
+    };
+    let active = bans
+        .iter()
+        .filter(|b| b.network.contains(&ip) && b.until > now())
+        .collect::<Vec<_>>();
+    let matched = matches!(reason, "block" | "ssh-ban");
+    let action = if matched && p.observe {
+        "observe"
+    } else if matched {
+        "block"
+    } else {
+        reason
+    };
+    json!({"new_tcp":reason,"policy_action":action,"source":ip,"matching_feeds":sources,"observe":p.observe,
+        "forward":forward,"port":port,"matching_block":matching(&p.block),"matching_allow":matching(&p.allow),
+        "management_exemption":ssh && p.admin==Some(ip),"active_entries":active})
 }
 #[cfg(test)]
 mod tests {

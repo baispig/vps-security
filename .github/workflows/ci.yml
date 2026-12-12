@@ -1,7 +1,7 @@
 name: Rust CI
 on:
   push:
-    branches: [v3, main]
+    branches: [v3, 'v3.*', main]
   pull_request:
   workflow_dispatch:
   workflow_call:

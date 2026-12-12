@@ -125,10 +125,6 @@ pub fn run(db: &Db) -> Result<Value> {
             return Err(e);
         }
     };
-    db.set(
-        "last-check",
-        &json!({"at":now(),"generation":health["generation"],"ok":health["ok"]}),
-    )?;
     if health["ok"] != true {
         db.alert("health", "Check protection status and feed freshness")?;
     }

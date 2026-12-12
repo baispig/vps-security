@@ -23,6 +23,9 @@ pub fn worker(name: &str) -> Result<()> {
         unsafe { libc::geteuid() } != 0,
         "HTTP worker must be unprivileged"
     );
+    if let Some(which) = name.strip_prefix("update-") {
+        return crate::update::download(which);
+    }
     let client = reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(25))
         .https_only(true)
@@ -303,6 +306,104 @@ pub fn inspect(db: &Db, source: &str) -> Result<Value> {
        "approval_required":altered(current,&f),"added":b.difference(&a).collect::<Vec<_>>(),"removed":a.difference(&b).collect::<Vec<_>>() }),
     )
 }
+// Only the requested source names survive failed initialization. The timer
+// must never activate a policy that the operator has not applied.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct Retry {
+    pub source: String,
+    pub due: i64,
+    pub initial: bool,
+    asns: Vec<u32>,
+    drop_feed: bool,
+    dshield: bool,
+}
+impl Retry {
+    fn policy(&self) -> Policy {
+        Policy {
+            asns: self.asns.clone(),
+            drop_feed: self.drop_feed,
+            dshield: self.dshield,
+            ..Policy::default()
+        }
+    }
+}
+fn schedule(db: &Db, p: &Policy, source: &str, initial: bool) -> Result<()> {
+    let due = if source.starts_with("DROP") {
+        db.get::<i64>(&format!("attempt-{source}"))?
+            .unwrap_or_default()
+            + 3600
+    } else {
+        0
+    }
+    .max(now() + 300);
+    let retry = Retry {
+        source: source.to_string(),
+        due,
+        initial,
+        asns: p.asns.clone(),
+        drop_feed: p.drop_feed,
+        dshield: p.dshield,
+    };
+    db.set("feed-retry", &retry)?;
+    eprintln!(
+        "{source} 获取失败，约 {} 分钟后可由定时器重试。首次安装只缓存名单，重跑原命令启用。",
+        (due - now() + 59) / 60
+    );
+    Ok(())
+}
+pub fn refresh(db: &Db, scheduled: bool, approve: Option<&str>) -> Result<Value> {
+    if scheduled && (db.has("pending")? || db.has("maintenance")?) {
+        return Ok(Value::Null);
+    }
+    policy::ready(db)?;
+    let retry = db.get::<Retry>("feed-retry")?;
+    if !db.has("active")? && !db.has("head")? && db.generation()? == 0 {
+        if !scheduled {
+            return Ok(
+                json!({"skipped":"unconfigured","retry":retry,"prefetched":db.has("prefetched")?}),
+            );
+        }
+        if let Some(r) = retry.filter(|r| r.initial && now() >= r.due) {
+            let _guard = db::named_lock("feeds")?;
+            if !db.has("active")? && !db.has("pending")? && !db.has("maintenance")? {
+                build(db, r.policy(), None, None)?;
+                let _writer = db::lock()?;
+                if !db.has("active")? && !db.has("pending")? {
+                    db.set("prefetched", &now())?;
+                    db.del("feed-retry")?;
+                }
+            }
+        }
+        return Ok(Value::Null);
+    }
+    if scheduled {
+        let due = retry
+            .filter(|r| !r.initial)
+            .map(|r| r.due)
+            .or(db.get::<i64>("next-refresh")?)
+            .unwrap_or(0);
+        if now() < due {
+            return Ok(Value::Null);
+        }
+    }
+    let _guard = db::named_lock("feeds")?;
+    let old = db.state()?;
+    if old.feeds.is_empty() {
+        return Ok(if scheduled {
+            Value::Null
+        } else {
+            json!({"skipped":"offline","generation":old.generation})
+        });
+    }
+    db.set("next-refresh", &(now() + 86400))?;
+    db.del("feed-retry")?;
+    let result = build(db, old.policy.clone(), Some(&old), approve)
+        .and_then(|s| policy::stage(db, s, old.generation, true, false));
+    if result.is_err() {
+        db.alert("refresh", "Feed refresh failed; inspect local logs")?;
+    }
+    result
+}
 pub fn build(
     db: &Db,
     policy: Policy,
@@ -331,7 +432,8 @@ pub fn build(
                     let then = db.get::<i64>(&key)?.unwrap_or(0);
                     ensure!(
                         now().saturating_sub(then) >= 3600,
-                        "wait one hour between DROP requests"
+                        "DROP 请求还需等待 {} 秒，已有缓存将继续用于防护",
+                        (then + 3600).saturating_sub(now())
                     );
                     db.set(&key, &now())
                 })?;
@@ -357,6 +459,9 @@ pub fn build(
             }
             Err(e) => {
                 eprintln!("{label}: {e}");
+                if previous.is_none_or(|old| old.policy.sources() == policy.sources()) {
+                    schedule(db, &policy, &label, previous.is_none())?;
+                }
                 let f = prior.with_context(|| format!("no verified snapshot for {label}"))?;
                 validate(&label, f, None)?;
                 stale.push(label.clone());

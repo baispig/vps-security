@@ -13,6 +13,11 @@ sudo(){ touch "$sandbox/elevated";return 1; }
 uname(){ case "$1" in -s) echo Linux;; -m) echo "$arch";; *) return 1;; esac; }
 nft(){ return 1; }
 curl(){
+  case "$fault" in
+    partial) printf 'touch %q\n' "$sandbox/elevated"; return 18 ;;
+    dns) return 6 ;;
+    ok) echo 'echo verified'; return 0 ;;
+  esac
   echo curl >>"$sandbox/seen"
   [[ $fault != transport ]] || return 22
   local dest=''
@@ -74,5 +79,20 @@ for flag in '--mode invalid' '--ssh-port 65536' '--ssh-port 0' '--mode' '--unkno
   attempt "${args[@]}"
   test ! -e "$sandbox/elevated"
   test ! -s "$sandbox/seen"
+done
+# Test the actual copyable README entry point in a shell without pipefail.
+quick=$(awk '/^\(s=\$\(curl /{ print; exit }' README.md)
+# Match the literal command, including the unexpanded shell variables.
+# shellcheck disable=SC2016
+[[ $quick == '(s=$(curl -qfsSL https://raw.githubusercontent.com/baispig/vps-security/'*'/scripts/install.sh) && bash -c "$s" --)' ]]
+for fault in dns partial ok; do
+  code=0
+  bash -c "$quick" >"$sandbox/trace" || code=$?
+  case "$fault" in
+    partial) test "$code" = 18 ;;
+    dns) test "$code" = 6 ;;
+    ok) test "$code" = 0; grep -qx verified "$sandbox/trace" ;;
+  esac
+  test ! -e "$sandbox/elevated"
 done
 echo 'PASS installer checks, both architectures, pinned files and optional provenance before sudo'

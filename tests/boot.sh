@@ -6,6 +6,11 @@ bin=$(realpath "$1")
 installer=$(realpath "$(dirname "$0")/../scripts/install.sh")
 distro=$2
 local_image=${3:-}
+predecessor=${4:-}
+if [[ -n $predecessor ]]; then
+  predecessor=$(realpath "$predecessor")
+  echo "36ef30d7d9a223578ebee418faa578a6b5f06f32c11764a2197564777f896f0f  $predecessor" | sha256sum -c -
+fi
 lab=$(mktemp -d)
 cd "$lab"
 cleanup(){
@@ -82,9 +87,11 @@ wait_boot(){
 wait_boot ""
 previous=$id
 guest 'cat >vps && chmod 700 vps' < "$bin"
+if [[ -n $predecessor ]]; then guest 'cat >previous && chmod 700 previous' < "$predecessor"; fi
 # Bind the installer fixture to this build. The guest must validate its local copy.
 hash=$(sha256sum < "$bin")
-sed "s/^sha_x86_64=.*/sha_x86_64=${hash%% *}/" "$installer" | guest 'cat >installer'
+version=$("$bin" --version)
+sed -e "s/^tag=.*/tag=v${version#* }/" -e "s/^sha_x86_64=.*/sha_x86_64=${hash%% *}/" "$installer" | guest 'cat >installer'
 guest 'bash -se' <<'GUEST'
 set -euo pipefail
 source /etc/os-release
@@ -107,9 +114,15 @@ if v confirm invalid;then exit 1;fi
 v confirm "$(cat code)"
 v health
 pid=$(sudo systemctl show -p MainPID vps-security-journal.service)
-bash installer --mode docker >repeat
+bash installer --mode docker --observe >repeat
+grep -q 'scope docker' repeat
+grep -q 'observe on' repeat
 test "$pid" = "$(sudo systemctl show -p MainPID vps-security-journal.service)"
 v status |grep '"mode":"host"' |grep '"generation":1'
+v list allow add 192.0.2.29,192.0.2.30 | grep '"pending":false'
+v list block add 198.51.100.22 198.51.100.23 | grep '"pending":true'
+v cancel
+v check 198.51.100.23 | grep '"new_tcp":"no-match"'
 v ban 192.0.2.88 --for 30m
 v list block add 192.0.2.22 --safe |grep '"pending":true'
 GUEST
@@ -124,7 +137,24 @@ v status | grep 'rolled_back' | grep '"pending_until":null'
 v health
 v bans | grep '192.0.2.88'
 sudo systemctl start vps-security-monitor
-/usr/local/sbin/vps-security status | grep '"expired":false'
+/usr/local/sbin/vps-security --json status | grep '"expired":false'
+if [[ -x ./previous ]]; then
+  # Exercise a real predecessor, then inject drift and verify automatic recovery.
+  sudo ./previous install
+  v --version | grep '3.0.0'
+  sudo nft add element inet vps_guard3 blockip4 '{ 198.51.100.40 }'
+  if bash installer --binary ./vps; then exit 1; fi
+  v --version | grep '3.0.0'
+  sudo nft delete element inet vps_guard3 blockip4 '{ 198.51.100.40 }'
+  bash installer --binary ./vps
+  test "$(v --version)" = "$(./vps --version)"
+  v health
+  v rollback
+  v --version | grep '3.0.0'
+  bash installer --binary ./vps
+  v health
+  echo 'PASS official predecessor upgrade, automatic recovery on drift and explicit rollback'
+fi
 v uninstall --confirm --purge
 test ! -e /usr/local/sbin/vps-security
 test ! -e /etc/systemd/system/vps-security-boot.service

@@ -260,7 +260,7 @@ impl Db {
         self.tx(|| {
             self.archive_active()?;
             self.0.execute_batch(
-                "DELETE FROM kv WHERE key IN ('active','generation','head','mirror','dirty','receipt','sysctl-intent','counters','previous','cursor','last-repair');
+                "DELETE FROM kv WHERE key IN ('active','generation','head','mirror','dirty','receipt','sysctl-intent','counters','previous','cursor','last-repair','last-check','next-refresh','feed-retry','prefetched');
                  DELETE FROM bans; DELETE FROM allowed; DELETE FROM penalties; DELETE FROM queue;"
             )?;
             Ok(())
@@ -287,6 +287,14 @@ impl Db {
                 self.set("sysctl", &after)?;
             }
             self.del("sysctl-intent")?;
+            self.del("last-check")?;
+            self.del("prefetched")?;
+            if s.generation == 1 || !self.has("next-refresh")? {
+                self.set("next-refresh", &(now() + 86400))?;
+            }
+            if s.stale.is_empty() && (s.generation == 1 || s.feeds.is_empty()) {
+                self.del("feed-retry")?;
+            }
             self.del("pending")?;
             self.set("receipt", &(s.generation, "committed", now()))
         })

@@ -1,6 +1,5 @@
 use crate::*;
-use std::io::{self, IsTerminal};
-fn local<'a>(s: &'a str, lang: &str) -> &'a str {
+pub(crate) fn local<'a>(s: &'a str, lang: &str) -> &'a str {
     if lang == "en" {
         return s;
     }
@@ -36,165 +35,556 @@ fn local<'a>(s: &'a str, lang: &str) -> &'a str {
         "true" => "是",
         "false" => "否",
         "null" => "—",
+        "verified" => "核验通过",
+        "unchecked" => "待核验",
+        "expired" => "状态过期",
+        "fault" => "防护异常",
+        "pending" => "待确认",
+        "drift" => "规则有偏差",
+        "static drift" => "静态名单有偏差",
+        "missing" => "规则缺失",
+        "conflict" => "归属冲突",
+        "unknown" => "未知",
+        "custom" => "自定义",
+        "ok" => "检查通过",
+        "manual" => "限时封禁",
+        "auto" => "SSH 自动封禁",
+        "trust" => "SSH 信任",
+        "updated" => "已更新",
+        "current" => "本机版本",
+        "latest" => "可用版本",
+        "update_available" => "有更新",
+        "previous_version" => "上一版本",
+        "unchanged" => "无变更",
+        "cached_sources" => "沿用缓存",
+        "committed" => "已确认",
+        "policy_digest" => "策略摘要",
+        "remote_confirmation" => "需独立 SSH 确认",
+        "apply" => "已执行",
+        "base_generation" => "原策略版本",
+        "rolled_back" => "已回滚",
+        "removed" => "已卸载",
+        "data_retained" => "保留历史",
+        "seconds" => "有效秒数",
+        "address" => "地址",
+        "dry_run" => "仅预览",
+        "unconfigured" => "未初始化",
+        "services" => "主机服务",
+        "assessment" => "主机检查",
+        "permissions" => "权限复核",
+        "baseline_recorded" => "已记录基线",
+        "uid_zero" => "管理员账号",
+        "unreadable" => "未读取项",
+        "ssh_recent" => "近期登录",
+        "journal" => "日志用量",
+        "disk" => "磁盘用量",
+        "free" => "内存用量",
+        "load" => "负载",
+        "backend" => "防火墙后端",
+        "cached_updates" => "软件更新缓存",
+        "utc" => "日期 UTC",
+        "failed" => "登录失败",
+        "accepted" => "登录成功",
+        "total" => "检查项总数",
+        "queued" => "通知队列",
+        "enabled" => "已开启",
+        "enforcement" => "规则执行",
+        "sensitive_ports" => "敏感端口",
+        "permitrootlogin" => "禁用 root 登录",
+        "passwordauthentication" => "禁用密码认证",
+        "kbdinteractiveauthentication" => "禁用键盘交互认证",
+        "block" => "黑名单",
+        "allow" => "白名单",
+        "heal" => "自动修复",
+        "rate" => "SSH 限速",
+        "harden" => "内核加固",
+        "asns" => "ASN 名单",
+        "drop_feed" => "启用 DROP",
+        "ssh_port" => "SSH 端口",
+        "admin" => "管理地址",
+        "timed set drift or recovery pending" => "限时规则不一致或等待恢复",
+        "rule mismatch" => "规则不一致",
         _ => s,
     }
 }
-pub fn display(v: &Value, lang: &str) {
-    if let Some(obj) = v.as_object() {
-        for (k, x) in obj {
-            let text = match x {
-                Value::String(s) => s.chars().filter(|c| !c.is_control()).collect(),
-                _ => x.to_string(),
-            };
-            println!("  {:<21}  {}", local(k, lang), local(&text, lang));
+pub(crate) fn strval(v: &Value) -> &str {
+    v.as_str().unwrap_or("—")
+}
+pub(crate) fn series(v: &Value) -> String {
+    v.as_array()
+        .map(|a| {
+            a.iter()
+                .map(|x| match x.as_str() {
+                    Some(s) => s.to_owned(),
+                    None => x.to_string(),
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "—".into())
+}
+fn action(v: &Value, en: bool) {
+    if let Some(code) = v["confirmation_code"].as_str() {
+        let remain = (v["pending_until"]
+            .as_i64()
+            .or_else(|| v["until"].as_i64())
+            .unwrap_or(0)
+            - now())
+        .max(0);
+        if en {
+            println!("  Pending · {remain}s left · confirm from a new SSH connection")
+        } else {
+            println!("  待确认 · 剩余 {remain} 秒 · 保留当前窗口，新建独立 SSH 连接执行")
         }
-    } else {
-        println!("{}", serde_json::to_string_pretty(v).unwrap_or_default());
+        println!(
+            "  sudo /usr/local/sbin/vps-security confirm {code} && sudo /usr/local/sbin/vps-security health"
+        );
     }
 }
-pub fn menu(db: &Db, lang: &str) -> Result<()> {
-    ensure!(
-        io::stdin().is_terminal() && io::stdout().is_terminal(),
-        "interactive terminal required"
-    );
-    let en = lang == "en";
-    let ask = |s: &str| -> Result<String> {
-        print!("{s} > ");
-        io::stdout().flush()?;
-        let mut input = String::new();
-        ensure!(io::stdin().read_line(&mut input)? > 0, "end of input");
-        Ok(input.trim().to_string())
+pub(crate) fn dashboard(v: &Value, en: bool) {
+    let lang = if en { "en" } else { "zh" };
+    let tr = |k: &str| local(strval(&v[k]), lang);
+    let flag = |k: &str| match (v[k] == true, en) {
+        (true, true) => "on",
+        (false, true) => "off",
+        (true, false) => "开",
+        _ => "关",
     };
-    loop {
-        println!(
-            "\x1b[2J\x1b[H\x1b[1;36m VPS Security   {}   ───────────────────────────────\x1b[0m",
-            env!("CARGO_PKG_VERSION")
-        );
-        if let Ok(s) = summary(db) {
-            display(&s, lang)
+    if v["configured"] == true {
+        let last = &v["last_deep_check"];
+        let age = last["at"]
+            .as_i64()
+            .map(|t| format!("{}s", (now() - t).max(0)))
+            .unwrap_or_else(|| "—".into());
+        let mut sources = series(&v["sources"]);
+        if sources.len() > 43 {
+            sources = format!("{}…", sources.chars().take(38).collect::<String>())
         }
-        let mut q =
-            db.0.prepare("SELECT drops FROM days ORDER BY day DESC LIMIT 14")?;
-        let mut data = q
-            .query_map([], |r| r.get::<_, i64>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        drop(q);
-        data.reverse();
-        let max = *data.iter().max().unwrap_or(&1).max(&1);
+        let ports = series(&v["ports"]);
+        let ports = if ports.len() > 30 {
+            format!("{}…", &ports[..28])
+        } else {
+            ports
+        };
+        if en {
+            println!(
+                "  {} · {} · {} · generation {} · last check {age}",
+                tr("verification"),
+                tr("firewall"),
+                tr("profile"),
+                v["generation"]
+            );
+            println!(
+                "  {} · TCP DNAT {ports} · SSH {} · guard {} · rate {}",
+                tr("mode"),
+                v["ssh"],
+                flag("guard"),
+                flag("rate")
+            );
+            println!(
+                "  hardening {} · repair {} · Telegram {} · timed {}",
+                flag("harden"),
+                flag("heal"),
+                flag("telegram"),
+                v["active_entries"]
+            );
+            println!(
+                "  Feeds {} · stale {} · {sources}",
+                v["feed_count"], v["stale_count"]
+            );
+            println!(
+                "  Since reload · drops {} · observed {}",
+                v["drops_since_reload"], v["observed_since_reload"]
+            );
+        } else {
+            println!(
+                "  {}  │  {} · {}  │  策略 #{}  │  上次深检 {age}",
+                tr("verification"),
+                tr("firewall"),
+                tr("profile"),
+                v["generation"]
+            );
+            println!(
+                "  {}  │  TCP 转发 {ports}  │  SSH {} · 自动封禁 {} · 限速 {}",
+                tr("mode"),
+                v["ssh"],
+                flag("guard"),
+                flag("rate")
+            );
+            println!(
+                "  内核加固 {}  │  自动修复 {}  │  Telegram {}  │  限时条目 {}",
+                flag("harden"),
+                flag("heal"),
+                flag("telegram"),
+                v["active_entries"]
+            );
+            println!(
+                "  名单 {} · 异常 {}  │  {sources}",
+                v["feed_count"], v["stale_count"]
+            );
+            println!(
+                "  重载以来     丢包 {}  ·  观察命中 {}",
+                v["drops_since_reload"], v["observed_since_reload"]
+            );
+        }
+        if v["verification"] == "fault" {
+            println!(
+                "  ! {} · {} → sudo vps-security health",
+                tr("firewall"),
+                series(&last["issues"])
+            );
+        }
+        if v["feed_count"] == 0 {
+            println!(
+                "  {}",
+                if en {
+                    "No online feeds · use online --commit"
+                } else {
+                    "未启用 AS31898 和 DROP · 运行 vps-security online 预览启用"
+                }
+            );
+        }
+        action(v, en);
+    } else {
         println!(
-            "  {}  {}",
-            if en { "Daily drops" } else { "每日丢包" },
-            data.iter()
-                .map(|v| ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█']
-                    [(*v as f64 / max as f64 * 7.) as usize])
-                .collect::<String>()
+            "  {}",
+            match (en, v["prefetched"] == true) {
+                (true, true) => "Feeds cached. Re-run installer to activate.",
+                (false, true) => "名单已缓存，尚未启用防护。重跑安装命令继续。",
+                (true, false) => "Not initialized. Re-run installer.",
+                _ => "尚未启用防护。请重跑安装命令继续初始化。",
+            }
         );
+    }
+    if let Some(t) = v["retry"]["due"].as_i64() {
+        let minutes = ((t - now()).max(0) + 59) / 60;
+        println!(
+            "  {} · {} {minutes} min",
+            strval(&v["retry"]["source"]),
+            if en {
+                "retry in ~"
+            } else {
+                "预计重试等待"
+            }
+        );
+    }
+}
+fn brief(v: &Value, lang: &str) -> String {
+    match v {
+        Value::Array(a) if a.is_empty() => "—".into(),
+        Value::Array(a) => a
+            .iter()
+            .map(|i| brief(i, lang))
+            .collect::<Vec<_>>()
+            .join(", "),
+        Value::Object(o) => o
+            .iter()
+            .map(|(k, v)| format!("{} {}", local(k, lang), brief(v, lang)))
+            .collect::<Vec<_>>()
+            .join(" · "),
+        Value::String(text) => local(text, lang)
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect(),
+        _ => local(&v.to_string(), lang).into(),
+    }
+}
+fn stamp(ts: &Value) -> String {
+    ts.as_i64()
+        .and_then(|t| time::OffsetDateTime::from_unix_timestamp(t).ok())
+        .map(|d| {
+            format!(
+                "{} {:02}:{:02}:{:02} UTC",
+                d.date(),
+                d.hour(),
+                d.minute(),
+                d.second()
+            )
+        })
+        .unwrap_or_else(|| "—".into())
+}
+fn entries(rows: &[Value], lang: &str) {
+    if rows.is_empty() {
+        println!(
+            "  {}",
+            if lang == "en" {
+                "No entries"
+            } else {
+                "暂无记录"
+            }
+        );
+    }
+    for r in rows {
+        if r["revision"].is_number() {
+            println!("  #{:<5}   {}", r["revision"], stamp(&r["time"]));
+        } else if r["event"].is_string() {
+            println!(
+                "  {}  {}  {}  {}s",
+                stamp(&r["time"]),
+                brief(&r["event"], lang),
+                brief(&r["source"], lang),
+                r["seconds"]
+            );
+        } else if r["network"].is_string() {
+            println!(
+                "  {}  {}  {} {}",
+                brief(&r["kind"], lang),
+                brief(&r["network"], lang),
+                if lang == "en" { "Until" } else { "到期" },
+                stamp(&r["until"])
+            );
+        } else {
+            println!("  {}", brief(r, lang));
+        }
+    }
+}
+pub fn display(v: &Value, lang: &str) {
+    let en = lang == "en";
+    if v.get("verification").is_some() {
+        dashboard(v, en);
+        return;
+    }
+    if v["skipped"].is_string() {
+        if v["skipped"] == "offline" {
+            println!(
+                "{}",
+                if en {
+                    "No online sources. Preview with vps-security online"
+                } else {
+                    "当前未启用在线名单。运行 sudo vps-security online 预览恢复默认来源。"
+                }
+            );
+        } else {
+            dashboard(v, en);
+        }
+        return;
+    }
+    if v["policy_action"].is_string() && !en {
+        if let Some(kind) = v["removed"].as_str() {
+            println!(
+                "  已移除{}，以下为剩余规则判断",
+                if kind == "auto" {
+                    "SSH 自动封禁"
+                } else {
+                    "手动临时封禁"
+                }
+            );
+        }
+        if v.get("ssh_exception").is_some() {
+            println!("  SSH 信任已调整，仅影响自动封禁。")
+        }
+        println!(
+            "  {}  TCP {}  ·  {}  ·  {}",
+            strval(&v["source"]),
+            v["port"],
+            if v["forward"] == true {
+                "容器转发"
+            } else {
+                "本机入站"
+            },
+            if v["verified"] == true {
+                "规则与策略一致"
+            } else {
+                "实际规则未核实，请运行 health"
+            }
+        );
+        println!(
+            "  策略判断    {}",
+            match strval(&v["policy_action"]) {
+                "block" => "拦截",
+                "observe" => "命中，仅记录，不拦截",
+                "exempt" => "已豁免",
+                "outside-scope" => "未覆盖此转发端口",
+                "rate-limited" => "受 SSH 连接速率限制",
+                _ => "未命中本工具的拦截规则",
+            }
+        );
+        for (k, l) in [
+            ("matching_block", "永久黑名单"),
+            ("matching_allow", "白名单"),
+            ("matching_feeds", "在线来源"),
+        ] {
+            if v[k].as_array().is_some_and(|a| !a.is_empty()) {
+                println!("  {l}    {}", series(&v[k]))
+            }
+        }
+        if v["management_exemption"] == true {
+            println!("  当前管理地址享有 SSH 豁免");
+        }
+        if let Some(entries) = v["active_entries"].as_array() {
+            for b in entries {
+                println!(
+                    "  {}  {} · 剩余 {} 秒",
+                    local(strval(&b["kind"]), lang),
+                    strval(&b["network"]),
+                    (b["until"].as_i64().unwrap_or(0) - now()).max(0)
+                )
+            }
+        }
+        return;
+    }
+    if v["changes"]["observe"]["before"] == true && v["changes"]["observe"]["after"] == false {
         println!(
             "{}",
             if en {
-                "  1 Health   2 Score   3 Audit   4 Report   5 Active bans\n  6 Feeds    7 Policy  8 SSH events   9 History   10 Telegram\n  11 Confirm    12 Cancel   13 Command   14 Timed ban    15 Unban\n 16 Profile   17 Allow / block   18 Check policy   19 Telegram setup\n 20 Hardening  21 Import  22 Revert  23 SSH trust  24 Repair   0 Exit"
+                "Warning: applying will enable blocking."
             } else {
-                "  1 健康检查   2 安全评分   3 主机巡检   4 今日报告   5 限时名单\n  6 名单刷新   7 导出策略   8 封禁记录   9 历史版本  10 通知状态\n 11 确认变更  12 撤销变更  13 命令操作  14 临时封禁  15 解封\n 16 防护等级  17 黑白名单  18 地址查询  19 通知设置  20 内核加固\n 21 导入策略  22 策略回滚  23 SSH 信任  24 尝试修复   0 退出"
+                "注意 · 应用后将从仅观察切换到实际拦截。"
             }
         );
-        print!("{}", if en { "Select > " } else { "选择 > " });
-        io::stdout().flush()?;
-        let mut input = libc::pollfd {
-            fd: 0,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // Polling the controlling terminal keeps the dashboard current without a web server.
-        if unsafe { libc::poll(&mut input, 1, 5000) } == 0 {
-            continue;
-        }
-        let mut input = String::new();
-        if io::stdin().read_line(&mut input)? == 0 {
-            return Ok(());
-        }
-        let choice = input.trim().to_string();
-        let line = match choice.as_str() {
-            "0" | "q" => return Ok(()),
-            "1" => "health".into(),
-            "2" => "score".into(),
-            "3" => "audit".into(),
-            "4" => "report".into(),
-            "5" => "bans".into(),
-            "6" => "refresh".into(),
-            "7" => "export".into(),
-            "8" => "events".into(),
-            "9" => "history".into(),
-            "10" => "telegram status".into(),
-            "11" => format!("confirm {}", ask("confirmation_code")?),
-            "12" => "cancel".into(),
-            "13" => {
-                println!(
-                    "profile standard --commit | list allow add IP | trust IP --for 1h | check IP --port 443 | telegram enable | revert ID --commit | --help"
-                );
-                ask("vps-security")?
+    }
+    if v["ok"].is_boolean() && v["sources"].as_array().is_some_and(|a| a.is_empty()) {
+        println!(
+            "{}",
+            if en {
+                "No online feeds enabled."
+            } else {
+                "  在线名单未启用，AS31898 和 DROP 均未加载。"
             }
-            "14" => format!("ban {} --for {}", ask("IP")?, ask("1h / 24h / 7d")?),
-            "15" => format!("unban {}", ask("IP [--auto]")?),
-            "17" => format!(
-                "list {} {} {}",
-                ask("allow / block")?,
-                ask("add / del")?,
-                ask("IP / CIDR")?
-            ),
-            "18" => format!("check {} --port {}", ask("IP")?, ask("TCP port")?),
-            "19" => format!("telegram {}", ask("enable / test / disable")?),
-            "23" => format!("trust {} --for {}", ask("IP")?, ask("1h / 24h")?),
-            "24" => "health --repair".into(),
-            "16" | "20" | "21" | "22" => {
-                let op = match choice.as_str() {
-                    "16" => format!("profile {}", ask("light / standard / strict")?),
-                    "20" => format!("harden {}", ask("on / off")?),
-                    "21" => format!("apply {}", ask("TOML path")?),
-                    _ => format!("revert {}", ask("revision")?),
-                };
-                ensure!(op.split_whitespace().count() == 2, "one argument required");
-                let preview = Command::new(std::env::current_exe()?)
-                    .arg("--json")
-                    .args(op.split_whitespace())
-                    .output()?;
-                if !preview.status.success() {
-                    eprintln!("{}", String::from_utf8_lossy(&preview.stderr));
-                    ask("Return")?;
-                    continue;
-                }
-                let doc: Value = serde_json::from_slice(&preview.stdout)?;
-                display(&doc, lang);
-                if ask(if en {
-                    "Type YES to stage"
-                } else {
-                    "输入 YES 暂时应用"
-                })? != "YES"
-                {
-                    continue;
-                }
-                if choice == "21" {
-                    format!(
-                        "{op} --commit --digest {}",
-                        doc["policy_digest"].as_str().context("no digest")?
-                    )
-                } else {
-                    format!("{op} --commit")
-                }
-            }
-            _ => continue,
-        };
-        if !line.is_empty()
-            && !matches!(
-                line.split_whitespace().next(),
-                Some("menu" | "worker" | "listen" | "tick" | "boot")
-            )
+        );
+    }
+    if !en && v.get("pending").is_some() {
+        if v["unchanged"] == true {
+            println!("  当前配置已一致，无需更改。");
+            return;
+        }
+        if v["pending"] == true {
+            println!("  策略 #{} 暂时生效，超时将自动回滚。", v["generation"]);
+            action(v, false);
+        } else {
+            println!("  策略 #{} 已保存并生效。", v["generation"]);
+        }
+        if v["cached_sources"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty())
         {
-            Command::new(std::env::current_exe()?)
-                .arg("--lang")
-                .arg(lang)
-                .args(line.split_whitespace())
-                .status()?;
+            println!("  仍在使用缓存的来源  {}", series(&v["cached_sources"]));
         }
-        ask(if en { "Return" } else { "回车返回" })?;
+        return;
+    }
+    if !en && v.get("ok").is_some() && v.get("firewall").is_some() {
+        println!(
+            "  {}  ·  {}  ·  策略 #{}",
+            if v["ok"] == true {
+                "核验通过"
+            } else {
+                "发现异常"
+            },
+            brief(&v["firewall"], lang),
+            v["generation"]
+        );
+        if let Some(list) = v["issues"].as_array() {
+            for issue in list {
+                println!("  ! {}", brief(issue, lang));
+            }
+        }
+        if let Some(list) = v["sources"].as_array() {
+            for f in list {
+                println!(
+                    "  {}   {} 个网段   {} 秒前获取",
+                    strval(&f["name"]),
+                    f["count"],
+                    (now() - f["fetched"].as_i64().unwrap_or(0)).max(0)
+                );
+            }
+        }
+        return;
+    }
+    if let Some(rows) = v.as_array() {
+        entries(rows, lang);
+        return;
+    }
+    if let Some(obj) = v.as_object() {
+        for (k, x) in obj {
+            if !en
+                && matches!(k.as_str(), "next" | "confirmation_code" | "until")
+                && v.get("pending").is_some()
+            {
+                continue;
+            }
+            if k == "sources"
+                && x.as_array()
+                    .is_some_and(|a| a.first().is_some_and(|f| f.is_object()))
+            {
+                for f in x.as_array().unwrap() {
+                    println!(
+                        "  {}  {} · {} · {}s",
+                        local(k, lang),
+                        strval(&f["name"]),
+                        f["count"],
+                        (now() - f["fetched"].as_i64().unwrap_or(0)).max(0)
+                    )
+                }
+                continue;
+            }
+            if k == "changes"
+                && let Some(changes) = x.as_object()
+            {
+                for (name, change) in changes {
+                    let name = if !en && name == "ports" {
+                        "转发端口"
+                    } else {
+                        local(name, lang)
+                    };
+                    if change.get("added").is_some() {
+                        for (sign, op) in [("+", "added"), ("-", "removed")] {
+                            if let Some(items) = change[op].as_array() {
+                                for item in items {
+                                    println!("  {sign} {name}  {}", brief(item, lang));
+                                }
+                            }
+                        }
+                    } else {
+                        println!(
+                            "  {name}    {} → {}",
+                            brief(&change["before"], lang),
+                            brief(&change["after"], lang)
+                        );
+                    }
+                }
+                continue;
+            }
+            if k == "assessment" {
+                println!("\n  {}", local(k, lang));
+                display(x, lang);
+                continue;
+            }
+            if k == "checks"
+                && let Some(checks) = x.as_object()
+            {
+                for (name, val) in checks {
+                    let result = match (val.as_bool(), en) {
+                        (Some(true), true) => "OK",
+                        (Some(true), false) => "通过",
+                        (Some(false), true) => "Review",
+                        (Some(false), false) => "需复核",
+                        (None, true) => "Unknown",
+                        _ => "未知",
+                    };
+                    println!("  {result}    {}", local(name, lang));
+                }
+                continue;
+            }
+            if matches!(k.as_str(), "free" | "disk" | "ssh_recent")
+                && let Some(text) = x.as_str()
+            {
+                println!("  {}", local(k, lang));
+                for line in text.lines() {
+                    println!(
+                        "    {}",
+                        line.chars().filter(|c| !c.is_control()).collect::<String>()
+                    );
+                }
+                continue;
+            }
+            if k == "policy_digest" && v.get("pending").is_some() {
+                continue;
+            }
+            println!("  {:<14}  {}", local(k, lang), brief(x, lang));
+        }
+        action(v, en);
+    } else {
+        println!("{}", serde_json::to_string_pretty(v).unwrap_or_default());
     }
 }

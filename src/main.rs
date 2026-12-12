@@ -131,10 +131,12 @@ mod kernel_tests {
 mod feeds;
 mod guard;
 mod host;
+mod menu;
 mod monitor;
 mod policy;
 mod service;
 mod ui;
+mod update;
 use clap::{Parser, Subcommand};
 use monitor::day;
 use std::os::unix::fs::PermissionsExt;
@@ -146,17 +148,22 @@ use std::os::unix::fs::PermissionsExt;
 )]
 struct Cli {
     #[arg(long, global = true)]
+    /// 输出机器可读 JSON
     json: bool,
     #[arg(long, global = true)]
+    #[arg(value_parser=["zh","en"])]
     lang: Option<String>,
     #[command(subcommand)]
     action: Option<Action>,
 }
 #[derive(Subcommand)]
 enum Action {
-    /// Install binary & services only. Use init for first policy.
-    Install,
-    /// Create initial policy (host/docker/podman/auto)
+    /// 安装程序及 systemd 服务 / Install services
+    Install {
+        #[arg(long, hide = true)]
+        from_digest: Option<String>,
+    },
+    /// 首次启用防护 / Initialize protection
     Init {
         #[arg(long, default_value = "host")]
         mode: String,
@@ -167,77 +174,120 @@ enum Action {
         #[arg(long)]
         heal: bool,
         #[arg(long)]
+        /// 强制开启 120 秒确认与回滚
         safe: bool,
         #[arg(long)]
         ssh_port: Option<u16>,
     },
-    /// Print default TOML
+    /// 输出默认策略 / Print default TOML
     Template,
-    /// Inspect a TOML policy without applying
-    Plan {
-        file: String,
-    },
-    /// Replace policy using a TOML file (preview unless --commit)
+    /// 预览 TOML 文件 / Preview policy
+    Plan { file: String },
+    /// 导入策略，默认预览 / Apply reviewed TOML
     Apply {
         file: String,
         #[arg(long)]
+        /// 应用已预览的变更
         commit: bool,
         #[arg(long)]
+        /// 强制开启 120 秒确认与回滚
         safe: bool,
         #[arg(long)]
         accept_dshield: bool,
         #[arg(long)]
         digest: Option<String>,
     },
+    /// 切换防护等级 / Choose a preset
     Profile {
+        #[arg(value_parser=["light","standard","strict"])]
         level: String,
+        #[arg(long)]
+        /// 应用已预览的变更
+        commit: bool,
+        #[arg(long)]
+        /// 强制开启 120 秒确认与回滚
+        safe: bool,
+    },
+    /// 批量修改黑白名单 / Edit address lists
+    #[command(
+        after_help = "示例  vps-security list block add 192.0.2.1 198.51.100.0/24 --preview\n      vps-security list allow del 192.0.2.1"
+    )]
+    List {
+        #[arg(value_parser=["allow","block"])]
+        kind: String,
+        #[arg(value_parser=["add","del"])]
+        op: String,
+        #[arg(required = true, value_delimiter = ',')]
+        /// 一个或多个 IP / CIDR，可用空格或逗号分隔
+        cidr: Vec<String>,
+        #[arg(long, help = "仅预览，不应用")]
+        preview: bool,
+        #[arg(long)]
+        digest: Option<String>,
+        #[arg(long)]
+        /// 强制开启 120 秒确认与回滚
+        safe: bool,
+    },
+    /// 设置容器覆盖范围，默认预览，--commit 生效
+    Scope {
+        #[arg(value_parser=["host","docker","podman","auto"])]
+        mode: String,
+        #[arg(long, value_delimiter = ',')]
+        ports: Vec<u16>,
         #[arg(long)]
         commit: bool,
         #[arg(long)]
-        safe: bool,
+        digest: Option<String>,
     },
-    /// Modify a manual allow or block list
-    List {
-        kind: String,
-        op: String,
-        cidr: String,
+    /// 在现有策略上启用 AS31898 和 DROP，--commit 生效
+    Online {
         #[arg(long)]
-        safe: bool,
+        commit: bool,
+        #[arg(long)]
+        digest: Option<String>,
     },
-    /// Preview reversible host baseline changes, use --commit to stage
+    /// 管理内核加固 / Preview or apply host hardening
     Harden {
         #[arg(value_parser=["on","off"])]
         mode: String,
         #[arg(long)]
+        /// 应用已预览的变更
         commit: bool,
     },
+    /// 观察开关，off 开始拦截 / Toggle observation
     Observe {
         #[arg(value_parser=["on","off"])]
         mode: String,
     },
-    /// Rotate SSH management exemption to the current login
+    /// 更新 SSH 管理地址 / Rotate SSH exemption
     Rotate,
+    /// 导出当前策略 / Export policy
     Export,
+    /// 刷新在线名单 / Refresh feeds
     Refresh {
+        #[arg(long, hide = true)]
+        scheduled: bool,
         #[arg(long)]
         approve: Option<String>,
     },
-    /// Show exact cached CIDR additions and removals before approval
-    Candidate {
-        source: String,
-    },
-    Confirm {
-        code: String,
-    },
+    /// 查看名单变化 / Inspect a feed change
+    Candidate { source: String },
+    /// 在新连接确认变更 / Confirm a pending change
+    Confirm { code: String },
+    /// 撤销待确认变更 / Cancel a pending change
     Cancel,
+    /// 查看策略历史 / List policy revisions
     History,
+    /// 恢复历史策略 / Restore a revision
     Revert {
         id: i64,
         #[arg(long)]
         accept_dshield: bool,
         #[arg(long)]
+        /// 应用已预览的变更
         commit: bool,
     },
+    /// 限时封禁 IP / Temporarily block an IP
     Ban {
         ip: IpAddr,
         #[arg(long = "for")]
@@ -245,11 +295,13 @@ enum Action {
         #[arg(long)]
         dry_run: bool,
     },
+    /// 解除临时封禁并复核 / Remove a ban and recheck
     Unban {
         ip: IpAddr,
         #[arg(long)]
         auto: bool,
     },
+    /// 临时豁免 SSH 自动封禁 / Manage SSH trust
     Trust {
         ip: IpAddr,
         #[arg(long = "for", conflicts_with = "revoke")]
@@ -257,37 +309,50 @@ enum Action {
         #[arg(long)]
         revoke: bool,
     },
+    /// 查看限时名单 / List temporary entries
     Bans,
+    /// 查看 SSH 事件 / View SSH events
     Events,
+    /// 诊断 IP、端口与命中原因 / Explain a TCP decision
     Check {
         ip: IpAddr,
-        #[arg(long)]
+        #[arg(long, default_value_t = 443)]
         port: u16,
         #[arg(long)]
         dnat: bool,
     },
+    /// 快速查看状态 / Show status
     Status,
+    /// 核验实际规则及来源 / Verify deployed protection
     Health {
         #[arg(long)]
         repair: bool,
     },
+    /// 查看安全评分 / Show assessment
     Score,
+    /// 巡检系统 / Audit host
     Audit {
         #[arg(long)]
         record: bool,
     },
+    /// 查看统计日报 / Show daily report
     Report {
         #[arg(long)]
         date: Option<String>,
     },
-    Telegram {
-        action: String,
-    },
+    /// 管理 Telegram 通知 / Configure notifications
+    Telegram { action: String },
+    /// 打开交互菜单 / Open dashboard
     Menu,
+    /// 免登录检查或升级稳定版 / Update to stable v3
     Update {
-        version: String,
+        version: Option<String>,
+        #[arg(long, help = "只检查是否有更新")]
+        check: bool,
     },
+    /// 恢复上一版程序 / Restore previous binary
     Rollback,
+    /// 卸载并恢复受管设置 / Remove managed protection
     Uninstall {
         #[arg(long)]
         confirm: bool,
@@ -295,9 +360,7 @@ enum Action {
         purge: bool,
     },
     #[command(hide = true)]
-    Worker {
-        source: String,
-    },
+    Worker { source: String },
     #[command(hide = true)]
     Boot,
     #[command(hide = true)]
@@ -306,6 +369,33 @@ enum Action {
     Listen,
     #[command(hide = true)]
     Monitor,
+}
+fn detect_mode(mode: &str) -> String {
+    if mode != "auto" {
+        return mode.into();
+    }
+    if Path::new("/run/docker.sock").exists() {
+        "docker"
+    } else if Path::new("/run/podman/podman.sock").exists() {
+        "podman"
+    } else {
+        "host"
+    }
+    .into()
+}
+fn edit_policy(
+    db: &Db,
+    old: State,
+    mut p: Policy,
+    commit: bool,
+    safe: bool,
+    digest: Option<String>,
+) -> Result<Value> {
+    p.normalize();
+    if let Some(d) = digest {
+        ensure!(p.digest(old.generation)? == d, "策略已变化，请重新预览");
+    }
+    policy_change(db, Some(old), p, commit, safe, false)
 }
 fn policy_change(
     db: &Db,
@@ -331,6 +421,7 @@ fn policy_change(
             ..prev.clone()
         }
     } else {
+        let _guard = db::named_lock("feeds")?;
         feeds::build(db, p, old.as_ref(), None)?
     };
     policy::stage(db, state, base, false, safe)
@@ -346,7 +437,10 @@ fn summary(db: &Db) -> Result<Value> {
             !db.has("head")? && db.generation()? == 0,
             "inconsistent active state, run health --repair"
         );
-        return Ok(json!({"configured":false,"sampled_at":now()}));
+        return Ok(
+            json!({"configured":false,"sampled_at":now(),"verification":"unconfigured",
+            "retry":db.get::<feeds::Retry>("feed-retry")?,"prefetched":db.has("prefetched")?}),
+        );
     };
     let s = &h.policy;
     let firewall = firewall::structure(&h)?;
@@ -354,23 +448,64 @@ fn summary(db: &Db) -> Result<Value> {
         "enforce" | "observe" => firewall::counters()?,
         _ => (0, 0),
     };
+    let last = db.get::<Value>("last-check")?.unwrap_or(Value::Null);
+    let verification = if !matches!(firewall, "observe" | "enforce") {
+        "fault"
+    } else if pending.is_some() {
+        "pending"
+    } else if last["generation"] != h.generation || last["boot_id"] != policy::boot()? {
+        "unchecked"
+    } else if last["ok"] == false {
+        "fault"
+    } else if last["ok"] == true
+        && last["at"]
+            .as_i64()
+            .is_some_and(|t| (0..=125).contains(&(now() - t)))
+    {
+        "verified"
+    } else {
+        "unchecked"
+    };
     let mut view = json!({"configured":true,"firewall":firewall,"sampled_at":now(),"boot_id":policy::boot()?,
     "confirmation_code":pending.as_ref().map(|p|&p.confirmation),"pending_until":pending.as_ref().map(|p|p.deadline),"confirmed_generation":db.generation()?,
     "generation":h.generation,"mode":s.mode,"profile":s.profile,"guard":s.guard,"rate":s.rate,"harden":s.harden,"heal":s.heal,"ssh":s.ssh_port,
     "active_entries":db.count_bans()?,"drops_since_reload":drops,"observed_since_reload":obs,
-    "feed_count":h.feeds,"stale_count":h.stale,"telegram":Path::new(TOKEN).exists(),"last_deep_check":db.get::<Value>("last-check")?,
+    "feed_count":h.feeds,"stale_count":h.stale,"telegram":Path::new(TOKEN).exists(),"last_deep_check":last,"verification":verification,
+    "ports":s.ports,"sources":s.sources(),"retry":db.get::<feeds::Retry>("feed-retry")?,
+    "next_refresh":db.get::<i64>("next-refresh")?,
     "receipt":db.get::<Value>("receipt")?});
     if pending.is_some() {
         view["phase"] = json!("candidate; SSH decisions queued until confirmation")
     }
     Ok(view)
 }
+fn diagnose(db: &Db, ip: IpAddr, port: u16, forward: bool) -> Result<Value> {
+    let candidate = db.get::<policy::Pending>("pending")?;
+    let pending = candidate.is_some();
+    let s = if let Some(p) = candidate {
+        p.next
+    } else {
+        db.state()?
+    };
+    let bans = db.bans()?;
+    let mut result = explain(&s, &bans, ip, port, forward);
+    let actual = firewall::status(&s);
+    let ok = matches!(&actual, Ok("observe" | "enforce"))
+        && firewall::timed_matches(&bans).unwrap_or(false)
+        && (pending || db.generation()? == s.generation);
+    result["kernel"] = json!(actual.unwrap_or("unknown"));
+    result["verified"] = json!(ok);
+    if !ok && !pending && db.generation()? == s.generation {
+        db.set("last-check",&json!({"boot_id":policy::boot()?,"at":now(),"generation":s.generation,"ok":false,"issues":["rule mismatch"]}))?;
+    }
+    Ok(result)
+}
 fn execute(db: &Db, act: Action, language: &str) -> Result<Value> {
     use Action::*;
     match act {
-        Install => service::install(db, false),
-        Rollback => service::install(db, true),
-        Update { version } => service::update(&version),
+        Install { from_digest } => service::install(db, false, from_digest.as_deref()),
+        Rollback => service::install(db, true, None),
+        Update { version, check } => update::run(db, version.as_deref(), check),
         Uninstall { confirm, purge } => {
             ensure!(confirm, "uninstall requires --confirm");
             service::uninstall(db, purge)
@@ -387,16 +522,7 @@ fn execute(db: &Db, act: Action, language: &str) -> Result<Value> {
                 db.get::<State>("active")?.is_none(),
                 "already initialized; use apply or profile"
             );
-            if mode == "auto" {
-                mode = if Path::new("/run/docker.sock").exists() {
-                    "docker"
-                } else if Path::new("/run/podman/podman.sock").exists() {
-                    "podman"
-                } else {
-                    "host"
-                }
-                .into()
-            }
+            mode = detect_mode(&mode);
             let mut p = Policy {
                 mode,
                 observe,
@@ -492,45 +618,71 @@ fn execute(db: &Db, act: Action, language: &str) -> Result<Value> {
             p.profile = "custom".into();
             policy_change(db, Some(old), p, true, false, false)
         }
+        Scope {
+            mode,
+            ports,
+            commit,
+            digest,
+        } => {
+            let old = db.state()?;
+            let mut p = old.policy.clone();
+            p.mode = detect_mode(&mode);
+            p.ports = if !ports.is_empty() {
+                ports
+            } else if p.mode == "host" {
+                vec![]
+            } else if p.ports.is_empty() {
+                vec![80, 443]
+            } else {
+                p.ports.clone()
+            };
+            edit_policy(db, old, p, commit, false, digest)
+        }
+        Online { commit, digest } => {
+            let old = db.state()?;
+            let mut p = old.policy.clone();
+            p.asns.push(31898);
+            p.drop_feed = true;
+            edit_policy(db, old, p, commit, false, digest)
+        }
         List {
             kind,
             op,
             cidr,
             safe,
+            preview,
+            digest,
         } => {
             let old = db.state()?;
             let mut p = old.policy.clone();
-            let entry = net(&cidr)?;
             let list = match kind.as_str() {
                 "allow" => &mut p.allow,
                 "block" => &mut p.block,
-                _ => bail!("allow or block"),
+                _ => bail!("allow 或 block"),
             };
+            let entries = cidr
+                .iter()
+                .map(|s| net(s))
+                .collect::<Result<std::collections::BTreeSet<_>>>()?;
             match op.as_str() {
-                "add" => list.push(entry),
+                "add" => list.extend(entries),
                 "del" => {
-                    ensure!(list.contains(&entry), "no such entry");
-                    list.retain(|n| *n != entry)
+                    ensure!(
+                        entries.iter().all(|ip| list.binary_search(ip).is_ok()),
+                        "有条目不在名单中，整批未改动"
+                    );
+                    list.retain(|ip| !entries.contains(ip));
                 }
-                _ => bail!("add or del"),
+                _ => bail!("add 或 del"),
             }
-            policy_change(db, Some(old), p, true, safe, false)
+            edit_policy(db, old, p, !preview, safe, digest)
         }
         Export => {
             let s = db.state()?;
             println!("{}", config::export(&s.policy, s.generation)?);
             Ok(Value::Null)
         }
-        Refresh { approve } => {
-            policy::ready(db)?;
-            let old = db.state()?;
-            let result = feeds::build(db, old.policy.clone(), Some(&old), approve.as_deref())
-                .and_then(|s| policy::stage(db, s, old.generation, true, false));
-            if result.is_err() {
-                db.alert("refresh", "Feed refresh failed; inspect local logs")?;
-            }
-            result
-        }
+        Refresh { approve, scheduled } => feeds::refresh(db, scheduled, approve.as_deref()),
         Candidate { source } => feeds::inspect(db, &source),
         Confirm { code } => policy::finish(db, "confirm", Some(&code)),
         Cancel => policy::finish(db, "cancel", None),
@@ -581,7 +733,9 @@ fn execute(db: &Db, act: Action, language: &str) -> Result<Value> {
                 None,
                 false,
             )?;
-            Ok(json!({"unbanned":ip}))
+            let mut doc = diagnose(db, ip.to_canonical(), db.head()?.policy.ssh_port, false)?;
+            doc["removed"] = json!(if auto { "auto" } else { "manual" });
+            Ok(doc)
         }
         Trust {
             ip,
@@ -594,18 +748,14 @@ fn execute(db: &Db, act: Action, language: &str) -> Result<Value> {
                 Some(duration(&ttl.context("--for or --revoke")?)?)
             };
             guard::manual(db, "trust", ip.to_canonical(), secs, false)?;
-            Ok(json!({"ssh_exception":ip,"seconds":secs}))
+            let mut doc = diagnose(db, ip.to_canonical(), db.head()?.policy.ssh_port, false)?;
+            doc["ssh_exception"] = json!(ip);
+            doc["seconds"] = json!(secs);
+            Ok(doc)
         }
         Bans => Ok(json!(db.bans()?)),
         Events => db.events(),
-        Check { ip, port, dnat } => {
-            let s = if let Some(p) = db.get::<policy::Pending>("pending")? {
-                p.next
-            } else {
-                db.state()?
-            };
-            Ok(explain(&s, &db.bans()?, ip.to_canonical(), port, dnat))
-        }
+        Check { ip, port, dnat } => diagnose(db, ip.to_canonical(), port, dnat),
         Status => summary(db),
         Health { repair } => policy::health(db, repair, false),
         Score => host::score(db),
@@ -619,7 +769,7 @@ fn execute(db: &Db, act: Action, language: &str) -> Result<Value> {
         }
         Telegram { action } => monitor::telegram(db, &action),
         Menu => {
-            ui::menu(db, language)?;
+            menu::menu(db, language)?;
             Ok(Value::Null)
         }
         Boot => policy::finish(db, "boot", None),
@@ -682,9 +832,14 @@ fn entry() -> Result<()> {
                     .is_some_and(|t| (0..=125).contains(&now().saturating_sub(t)));
             summary["expired"] = json!(stale);
             if stale {
-                summary["firewall"] = json!("unknown")
+                summary["firewall"] = json!("unknown");
+                summary["verification"] = json!("expired");
             }
-            println!("{summary}");
+            if cli.json {
+                println!("{summary}");
+            } else {
+                ui::display(&summary, cli.lang.as_deref().unwrap_or("zh"));
+            }
             ensure!(!stale, "stale status");
             return Ok(());
         }
@@ -710,7 +865,7 @@ fn entry() -> Result<()> {
         "unsafe state directory"
     );
     let db = Db::open()?;
-    if matches!(act, Action::Monitor | Action::Refresh { .. })
+    if matches!(act, Action::Monitor)
         && !db.has("active")?
         && !db.has("head")?
         && db.generation()? == 0
@@ -737,7 +892,7 @@ fn entry() -> Result<()> {
             ui::display(&out, &language)
         }
     }
-    if health && out["ok"] == false {
+    if (health && out["ok"] == false) || out.get("skipped").is_some() {
         std::process::exit(2)
     }
     Ok(())
