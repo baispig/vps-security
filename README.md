@@ -133,7 +133,7 @@ Docker 和 Podman 模式仅附加对经过 DNAT 的原始 TCP 目标端口的过
 
 ## SSH 防护
 
-`guard = true` 时内置监听器基于 journal 中 OpenSSH 的认证事件工作。10 分钟内连续累计至少 5 条匹配的失败日志触发 SSH 专用封禁。按近 31 天的记录，依次封禁 1 小时、6 小时、1 天、7 天、30 天。日志匹配次数与登录会话次数可能不同。`ipv6_prefix` 默认 128，可设为 64 到 128，范围越大越容易影响共享用户。信任例外只针对自动封禁，不会解除基础名单或 SSH 限速。
+`guard = true` 时内置监听器基于 journal 中 OpenSSH 的认证事件工作。10 分钟内累计至少 5 条匹配的失败日志触发 SSH 专用封禁。按近 31 天的记录，依次封禁 1 小时、6 小时、1 天、7 天、30 天。日志匹配次数与登录会话次数可能不同。`ipv6_prefix` 默认 128，可设为 64 到 128，范围越大越容易影响共享用户。信任例外只针对自动封禁，不会解除基础名单或 SSH 限速。
 
 ```bash
 sudo vps-security trust 192.0.2.10 --for 6h
@@ -189,6 +189,6 @@ cargo build --release --locked
 sudo bash tests/traffic.sh target/release/vps-security
 ```
 
-流量测试依赖 Bash、iproute2、nftables、util-linux、procps 和 netcat-openbsd，在临时的网络和挂载命名空间内使用文档地址及基准测试网段。`tests/container.sh` 只在一次性容器中运行。不要将宿主机网络命名空间或状态目录挂入容器。
+流量测试依赖 Bash、iproute2、nftables、util-linux、procps 和 netcat-openbsd，在临时的网络和挂载命名空间内使用文档地址及基准测试网段。测试会在 SSH 模拟端口持续传输数据，验证自动封禁阻止新连接、保留已建立连接，同时核对临时信任和 DNAT 端口范围。`tests/container.sh` 只在一次性容器中运行。不要将宿主机网络命名空间或状态目录挂入容器。
 
 [CI](.github/workflows/ci.yml) 在 v2、main 和 PR 运行格式检查、Clippy、单元测试、RustSec 审计、原生双架构 musl 构建、内核和流量测试、七个发行版容器测试。容器共享宿主内核，不能替代真实系统的开机和管理连接测试。[发布工作流](.github/workflows/release.yml) 仅匹配 v2 版本标签，复用 CI 产物并生成 SPDX SBOM、校验文件和 GitHub 构建来源证明。构建来源证明用于核对源码和工作流，不代表软件没有缺陷。

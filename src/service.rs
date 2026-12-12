@@ -252,7 +252,10 @@ pub fn update(tag: &str) -> Result<Value> {
     );
     let arch = std::env::consts::ARCH;
     let asset = format!("vps-security-{arch}-linux-musl");
-    let path = format!("{ROOT}/{asset}");
+    // Keep each update private until the exact file verified by gh has run.
+    // Parallel update commands must not replace one another's downloads.
+    let staging = format!("{ROOT}/update-{}-{}", std::process::id(), now());
+    let path = format!("{staging}/{asset}");
     let repo = "baispig/vps-security";
     let run = |args: &[&str]| -> Result<()> {
         ensure!(
@@ -261,39 +264,35 @@ pub fn update(tag: &str) -> Result<Value> {
         );
         Ok(())
     };
-    run(&[
-        "release",
-        "download",
-        tag,
-        "--repo",
-        repo,
-        "-p",
-        &asset,
-        "--dir",
-        ROOT,
-        "--clobber",
-    ])?;
-    run(&[
-        "attestation",
-        "verify",
-        &path,
-        "--repo",
-        repo,
-        "--signer-workflow",
-        "baispig/vps-security/.github/workflows/release.yml",
-        "--source-ref",
-        &format!("refs/tags/{tag}"),
-    ])?;
-    fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
-    ensure!(
-        capture(&path, &["--version"])
-            .is_some_and(|s| s.trim() == format!("vps-security {}", &tag[1..])),
-        "unexpected version"
-    );
-    let status = Command::new(&path).arg("install").status()?;
-    fs::remove_file(path)?;
-    ensure!(status.success(), "upgrade failed");
-    Ok(json!({"updated":tag}))
+    fs::create_dir(&staging)?;
+    let result = (|| -> Result<Value> {
+        run(&[
+            "release", "download", tag, "--repo", repo, "-p", &asset, "--dir", &staging,
+        ])?;
+        run(&[
+            "attestation",
+            "verify",
+            &path,
+            "--repo",
+            repo,
+            "--signer-workflow",
+            "baispig/vps-security/.github/workflows/release.yml",
+            "--source-ref",
+            &format!("refs/tags/{tag}"),
+        ])?;
+        fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+        ensure!(
+            capture(&path, &["--version"])
+                .is_some_and(|s| s.trim() == format!("vps-security {}", &tag[1..])),
+            "unexpected version"
+        );
+        let status = Command::new(&path).arg("install").status()?;
+        ensure!(status.success(), "upgrade failed");
+        Ok(json!({"updated":tag}))
+    })();
+    let _ = fs::remove_file(&path);
+    let _ = fs::remove_dir(staging);
+    result
 }
 #[test]
 fn service_scope() {

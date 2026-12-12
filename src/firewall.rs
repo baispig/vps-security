@@ -220,7 +220,7 @@ pub fn render(s: &State, bans: &[Ban], replace: bool) -> Result<String> {
     for set in ["block", "manual"] {
         t += &format!("ip saddr @{set}4 {hit}\nip6 saddr @{set}6 {hit}\n");
     }
-    t += "}\nchain input_guard {\ntype filter hook input priority -5; policy accept;\niifname \"lo\" return\nct direction reply return\nip6 hoplimit 255 icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert } return\n";
+    t += "}\nchain input_guard {\ntype filter hook input priority -5; policy accept;\niifname \"lo\" return\nct state established,related return\nct direction reply return\nip6 hoplimit 255 icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert } return\n";
     let port = p.ssh_port;
     if let Some(ip) = p.admin {
         let proto = if ip.is_ipv4() { "ip" } else { "ip6" };

@@ -13,7 +13,12 @@ mount -t tmpfs tmpfs /run
 unset SSH_CONNECTION
 tmp=$(mktemp -d)
 pids=()
-cleanup(){ for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null || :; done; wait || :; rm -f "$tmp/rules.toml"; rmdir "$tmp"; }
+cleanup(){
+  for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null || :; done
+  wait || :
+  rm -f "$tmp/rules.toml" "$tmp/stream" "$tmp/data4" "$tmp/data6"
+  rmdir "$tmp"
+}
 trap cleanup EXIT
 start_node(){
   unshare --net sleep 240 &
@@ -59,7 +64,7 @@ table inet test_dnat {
 }
 RULES
 for proto in 4 6; do
-  nc -"$proto" -l -k 8080 </dev/null >/dev/null &
+  nc -"$proto" -l -k 8080 </dev/null >"$tmp/data$proto" &
   pids+=("$!")
   nsenter -n -t "$server" -- nc -"$proto" -l -k 8443 </dev/null >/dev/null &
   pids+=("$!")
@@ -68,10 +73,44 @@ probe(){
   if c nc -w 1 -z "$2" "$3"; then result=pass; else result=drop; fi
   if [[ "$1" != "$result" ]]; then echo "Expected $1 at $2:$3, got $result";exit 1;fi
 }
-v init --mode docker --offline
+# Simulate a local SSH listener with established traffic on port 8080.
+v init --mode docker --offline --ssh-port 8080
+v export >"$tmp/rules.toml"
+sed -i 's/^guard = false$/guard = true/' "$tmp/rules.toml"
+v apply "$tmp/rules.toml" --commit
+mkfifo "$tmp/stream"
+received(){
+  for i in {1..40}; do
+    if grep -Fxq "$1" "$tmp/data$family"; then return 0; fi
+    sleep .05
+  done
+  echo "Expected IPv$family established data $1"
+  return 1
+}
 for family in 4 6; do
   if [[ $family == 4 ]]; then dst=198.18.1.1; src=198.18.1.2; else dst=2001:db8:1::1; src=2001:db8:1::2; fi
   for port in 8080 443; do probe pass "$dst" "$port"; done
+  nsenter -n -t "$client" -- nc -N -w 6 "$dst" 8080 <"$tmp/stream" >/dev/null &
+  session=$!
+  pids+=("$session")
+  exec 3>"$tmp/stream"
+  echo initial >&3
+  received initial
+  # Insert a fixture in this isolated namespace. New connections must be
+  # denied at the SSH port only. The existing stream must still carry data.
+  nft "add element inet vps_guard auto$family { $src timeout 30s }"
+  echo established >&3
+  received established
+  exec 3>&-
+  wait "$session"
+  unset 'pids[-1]'
+  probe drop "$dst" 8080
+  probe pass "$dst" 443
+  v trust "$src" --for 30s
+  probe pass "$dst" 8080
+  v trust "$src" --revoke
+  nft "delete element inet vps_guard auto$family { $src }"
+  echo "PASS IPv$family established stream, SSH-only ban and temporary trust"
   v ban "$src" --for 5s
   for port in 8080 443; do probe drop "$dst" "$port"; done
   sleep 4
