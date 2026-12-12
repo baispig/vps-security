@@ -1,64 +1,68 @@
 # VPS Security 3
 
-独立的 Linux 入站防护工具。Rust 单文件程序通过 nftables 管理 IPv4 和 IPv6 规则，提供 SSH 防护、限时封禁、可撤销的主机加固、审计和告警。无需面板。
+给 Linux VPS 使用的独立入站防护工具。默认拦截 Oracle AS31898 和 Spamhaus DROP 双栈名单。支持 Debian、Ubuntu 和 openSUSE 的 AMD64、ARM64 主机。
 
-**v3 只支持全新安装。** 只有 [Releases](https://github.com/baispig/vps-security/releases) 中已发布的不可变版本才适合使用正式版安装命令。分支构建请在测试机上按下方源码流程体验。
+## 一键安装
 
-> 默认名单包含 Oracle AS31898 和 Spamhaus DROP。一个 ASN 也承载正常业务。若管理、代理、用户或监控流量经过这些网络，请先用 `--observe` 观察。远程操作前保留原 SSH 窗口，确认云控制台可用。
+在有 systemd 和 nftables 管理权限的 VPS 上使用 Bash。root 或有 sudo 权限的普通账号均可。**只需 curl，无需 GitHub 账号、令牌或 gh。** 缺少 nftables 时会通过 apt 或 zypper 补装。
 
-## 安装
-
-适用于带 systemd、nftables、连接跟踪和网络管理权限的 Linux VPS。预编译架构为 AMD64 和 ARM64。受限容器、共享内核且无 NET_ADMIN 的实例不适合安装。已有其他版本时，先用原版本备份、停用并移除冲突文件。v3 拒绝旧状态库、旧加固文件及非本工具管理的同名程序或服务，没有自动迁移。
-
-### 正式版一键安装
-
-需要 Bash、当前用户已登录的 GitHub CLI（支持 `gh attestation verify --source-digest`）、SHA-256 工具和 sudo 或 root。以下整段可一次粘贴运行，固定版本为 `v3.0.0`。标签未发布、发布未锁定或校验失败时会停止。
+**先保留当前 SSH 窗口。** 默认立即试用本机入站拦截，120 秒内未确认会自动回滚。AS31898 也有正常用户。业务、代理或监控可能经过该网络时，请先用下面的观察模式。已安装旧主版本的主机请先备份并用原版本卸载，没有自动迁移。
 
 ```bash
-(
-  set -euo pipefail
-  repo=baispig/vps-security
-  tag=v3.0.0
-  tmp=$(mktemp -d)
-  trap 'rm -f -- "$tmp/install.sh"; rmdir "$tmp"' EXIT
-  test "$(gh api "repos/$repo/releases/tags/$tag" --jq '.immutable and (.draft|not) and (.prerelease|not)')" = true
-  sha=$(gh api "repos/$repo/commits/$tag" --jq .sha)
-  [[ $sha =~ ^[a-f0-9]{40}$ ]]
-  gh release download "$tag" -R "$repo" -p install.sh -D "$tmp"
-  gh attestation verify "$tmp/install.sh" -R "$repo" --source-ref "refs/tags/$tag" --source-digest "$sha" --signer-workflow "$repo/.github/workflows/release.yml"
-  bash "$tmp/install.sh" --mode host --observe
-)
+curl -fsSL https://raw.githubusercontent.com/baispig/vps-security/cf6bbcf24b638ecdbecc4402a217ae145081e5db/scripts/install.sh | bash
 ```
 
-安装器再次核对发布状态、提交、工作流、二进制及校验清单的来源证明，执行哈希和版本检查后才请求提权。缺少 nft 时会通过 apt 或 zypper 安装依赖。已有 v3 策略会保留。请使用可信终端和可执行的临时目录。验证依赖 GitHub 及本仓库的发布权限，独立渠道获得的提交摘要可作为额外核对依据。
+**安装后只需确认一次。** 新建一个独立 SSH 连接，把终端输出的整行 `confirm … && … health` 命令复制到新窗口执行，命令里已带本次确认码。看到 `"ok":true` 和 `"firewall":"enforce"` 表示拦截已生效，`"observe"` 表示仅观察。丢失确认码时重跑安装命令即可查看剩余时间，不会重置倒计时。
 
-### 从源码试用 v3 分支
+| 你想做什么 | 怎么操作 |
+| --- | --- |
+| 先观察，不拦截 | 将安装命令末尾的 `\| bash` 换成 `\| bash -s -- --observe` |
+| 保护 Docker / Podman | 换成 `\| bash -s -- --mode docker` 或 `\| bash -s -- --mode podman`，默认额外覆盖 TCP DNAT 80、443 |
+| 查看当前状态和管理菜单 | `sudo vps-security status` 或 `sudo vps-security menu` |
+| 撤销待确认的规则 | 原窗口运行 `sudo vps-security cancel` |
+| 从观察切到实际拦截 | `sudo vps-security observe off`，新建 SSH 连接确认本次变更 |
+| 检查环境，不安装 | 换成 `\| bash -s -- --check` |
+| 查看全部安装选项 | 换成 `\| bash -s -- --help` |
 
-准备 Git、Rust 1.91.1、C 编译器、系统 CA、nftables、iproute2。在可信的本地检出目录中构建，先核对提交再提权。
+root 可省略 `sudo`。如果系统找不到命令，请用完整路径 `/usr/local/sbin/vps-security`。再次运行安装器会保留已有配置，初始化参数只在首次配置时生效。
+
+<details>
+<summary>安装遇到问题、SSH 连接复用或无法访问 GitHub</summary>
+
+- 已有连接不能确认。使用 `ssh -o ControlMaster=no -o ControlPath=none user@host` 创建独立连接，把用户名和地址换成你的。无法重新连接时，在原窗口撤销，或等待自动回滚。由本地控制台发起的变更可在控制台确认。
+- SSH 端口会自动读取。需要手动指定时，在安装命令末尾将 `bash` 换成 `bash -s -- --ssh-port 2222`，按实际端口填写。
+- 提示找不到 curl 时，Debian / Ubuntu 运行 `sudo apt-get update && sudo apt-get install -y curl ca-certificates`，openSUSE 运行 `sudo zypper install curl ca-certificates`。
+- 下载失败或初始化中断时，修复网络后重跑原命令。若已安装同版本，安装器只继续初始化或显示状态。不会覆盖不同版本的程序。
+- 无法从 VPS 访问 GitHub 时，用另一台机器下载[固定版本安装器](https://raw.githubusercontent.com/baispig/vps-security/cf6bbcf24b638ecdbecc4402a217ae145081e5db/scripts/install.sh)和[对应架构的正式程序](https://github.com/baispig/vps-security/releases/tag/v3.0.0)，上传到同一目录，运行 `bash install.sh --binary "./vps-security-$(uname -m)-linux-musl"`。哈希仍须匹配。完全离线时先装好 nftables，再加 `--offline`。**离线初始化不包含 AS31898 或 DROP**，之后需编辑策略启用来源。
+- 受限容器或共享内核实例可能没有 NET_ADMIN 权限。请在能管理防火墙的宿主机运行。保留云控制台作为备用管理通道。
+
+</details>
+
+<details>
+<summary>下载校验、额外验签及版本说明</summary>
+
+快速安装固定到[安装器提交 cf6bbcf](https://github.com/baispig/vps-security/blob/cf6bbcf24b638ecdbecc4402a217ae145081e5db/scripts/install.sh)，从 [v3.0.0 正式版](https://github.com/baispig/vps-security/releases/tag/v3.0.0) 获取二进制。两个架构的 SHA-256 已写入安装器。下载后和复制到 root 专用目录后分别校验，随后核对程序版本。普通安装信任此处的固定链接及 GitHub HTTPS 内容，不要求本机登录。
+
+如需在本机另验 GitHub 构建证明，把最后的 `bash` 换成 `bash -s -- --verify`。此选项需要已登录且支持 `--source-digest` 的 GitHub CLI。验证包含发布锁定状态、来源提交、标签和签发工作流，失败即停止。也可先将安装器下载到本地审阅。已锁定的 v3.0.0 附件 `install.sh` 保留最初的 gh 流程，本文顶部的固定链接提供新版安装体验。
+
+</details>
+
+<details>
+<summary>从源码构建</summary>
+
+准备 Git、Rust 1.91.1、C 编译器、系统 CA、nftables、iproute2。核对提交再提权。
 
 ```bash
-git clone --branch v3 --single-branch https://github.com/baispig/vps-security.git
+git clone --depth 1 --branch v3.0.0 https://github.com/baispig/vps-security.git
 cd vps-security
-git log -1 --oneline
 cargo build --locked --release
 sudo ./target/release/vps-security install
-sudo --preserve-env=SSH_CONNECTION /usr/local/sbin/vps-security init --mode host --observe --safe
+sudo --preserve-env=SSH_CONNECTION /usr/local/sbin/vps-security init --mode host --safe
 ```
 
-`install` 安装程序和服务。首次 `init` 建立策略，可加 `--offline` 禁用在线名单，或用 `--ssh-port 2222` 明确实际管理端口。直接运行 `init` 默认执行拦截，以上示例显式开启观察。
+首次 `init` 后，请按上面的说明确认变更。从源码构建的文件哈希可能不同，快捷安装器不会接管它。
 
-### 确认变更
-
-看到 `pending=true` 后，记下 12 位 `confirmation_code`。保留原连接，**120 秒内新建独立 SSH 连接**，禁用连接复用，例如 `ssh -o ControlMaster=no -o ControlPath=none user@host`。在新连接上执行下列命令，将示例码替换为本次实际值。
-
-```bash
-sudo vps-security confirm 012345abcdef
-sudo vps-security health
-```
-
-原连接可执行 `sudo vps-security cancel`。超时、跨启动或未确认时重启会回滚，首次初始化回滚后需重新 `init`。本地控制台使用 `--safe` 也需要确认。远程识别依赖 OpenSSH 进程及连接信息，不要通过脱离 SSH 会话的后台任务代替交互操作。无法重新建立 SSH 时，请从控制台取消。
-
-确认业务可用后执行 `sudo vps-security observe off` 开始拦截，远程再次按提示确认。程序只管理 `inet vps_guard3`。不会清空全机规则、开放端口或修改 SSH 登录配置。其他防火墙仍可能独立拒绝流量。
+</details>
 
 ## 策略与作用范围
 
@@ -68,7 +72,7 @@ sudo vps-security health
 | `docker`、`podman` | 增加转发链，只处理指定原始目的端口的 TCP DNAT 流量。初始化默认 80、443 |
 | `auto` | 仅初始化可选，根据本地套接字选择模式。请复核实际网络路径 |
 
-保留已建立和相关连接、回包、回环及必要的 IPv6 邻居发现。白名单优先于拦截，管理地址例外仅对本机 SSH 端口生效。反代、CDN、用户态转发和 rootless 容器可能只暴露代理地址，请核对实际入口。主机规则无法解决上游带宽拥塞。
+程序只管理 `inet vps_guard3`，不会清空整机规则、开放端口或修改 SSH 登录设置。保留已建立和相关连接、回包、回环及必要的 IPv6 邻居发现。白名单优先于拦截，管理地址例外仅对本机 SSH 端口生效。反代、CDN、用户态转发和 rootless 容器可能只暴露代理地址，请核对实际入口。主机规则无法解决上游带宽拥塞。
 
 | 预设 | SSH 限速 | SSH 自动封禁 | 内核加固 | 表丢失自愈 |
 | --- | --- | --- | --- | --- |
@@ -169,7 +173,7 @@ sudo vps-security --json health
 
 `sudo vps-security update v3.x.y` 中填入更高的正式版本。执行用户的 GitHub CLI 必须具备读取公开发布和验证构建证明的能力。`sudo vps-security rollback` 显式换回已保存且通过校验的上一套程序与服务文件。策略回退请使用 `revert`。
 
-`sudo vps-security uninstall --confirm` 恢复受管设置并撤销本工具的防护，保留本地历史。首次卸载时加 `--purge` 会同时删除本地数据库，无法撤销。卸载前确认或取消暂存策略；发现外部文件冲突时先核对归属。
+`sudo vps-security uninstall --confirm` 恢复受管设置并撤销本工具的防护，保留本地历史。若想同时删除本地数据库，首次卸载时加 `--purge`，此操作无法撤销。卸载前确认或取消暂存策略，发现外部文件冲突时先核对归属。
 
 ## 验证与 CI
 
