@@ -24,6 +24,7 @@ jobs:
           rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt,clippy
           rustup default "$RUST_VERSION"
           for f in tests/*.sh scripts/*.sh; do bash -n "$f"; done
+          shellcheck scripts/*.sh tests/installer.sh tests/boot.sh
           bash tests/installer.sh
           cargo fmt --all --check
           cargo clippy --locked --all-targets -- -D warnings

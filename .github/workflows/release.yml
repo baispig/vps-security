@@ -34,8 +34,9 @@ jobs:
           chmod +x dist/vps-security-x86_64-linux-musl
           test "$(dist/vps-security-x86_64-linux-musl --version)" = "vps-security $version"
           test -s "docs/releases/$GITHUB_REF_NAME.md"
-          grep -Fxq "tag=$GITHUB_REF_NAME" scripts/install.sh
-          cp scripts/install.sh dist/
+          bash scripts/prepare-installer.sh "$GITHUB_REF_NAME" "$GITHUB_SHA" dist
+          bash -n dist/install.sh
+          bash dist/install.sh --check --binary dist/vps-security-x86_64-linux-musl
       - uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56
         with:
           path: .

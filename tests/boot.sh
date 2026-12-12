@@ -3,6 +3,7 @@
 set -euo pipefail
 [[ $EUID != 0 ]] || { echo "Run as an ordinary user"; exit 1; }
 bin=$(realpath "$1")
+installer=$(realpath "$(dirname "$0")/../scripts/install.sh")
 distro=$2
 local_image=${3:-}
 lab=$(mktemp -d)
@@ -81,26 +82,23 @@ wait_boot(){
 wait_boot ""
 previous=$id
 guest 'cat >vps && chmod 700 vps' < "$bin"
+# Bind the installer fixture to this build. The guest must validate its local copy.
+hash=$(sha256sum < "$bin")
+sed "s/^sha_x86_64=.*/sha_x86_64=${hash%% *}/" "$installer" | guest 'cat >installer'
 guest 'bash -se' <<'GUEST'
 set -euo pipefail
 source /etc/os-release
 echo "$PRETTY_NAME"
 sudo cloud-init status --wait || [[ $? == 2 ]]
-if ! sudo sh -c 'command -v nft' >/dev/null;then
-  case "$ID" in
-    debian|ubuntu)
-      sudo apt-get -o Acquire::Retries=3 -qq update
-      sudo apt-get -o Acquire::Retries=3 -y -qq install --no-install-recommends nftables ;;
-    opensuse*) sudo zypper -n install --no-recommends nftables ;;
-    *) exit 1;;
-  esac
-fi
-sudo ./vps install
 v(){ sudo --preserve-env=SSH_CONNECTION /usr/local/sbin/vps-security --json "$@"; }
-v init --offline --safe >pending
-sed -nE 's/.*"confirmation_code":"([0-9a-f]{12})".*/\1/p' pending >code
+bash installer --check --binary ./vps
+test ! -e /usr/local/sbin/vps-security
+bash installer --binary ./vps --offline >pending
+sed -nE 's/.* confirm ([0-9a-f]{12}) .*/\1/p' pending >code
 [[ -s code ]]
 if v confirm "$(cat code)";then exit 1;fi
+bash installer >repeat
+grep -q " confirm $(cat code) " repeat
 GUEST
 guest 'bash -se' <<'GUEST'
 set -euo pipefail
@@ -108,6 +106,10 @@ v(){ sudo --preserve-env=SSH_CONNECTION /usr/local/sbin/vps-security --json "$@"
 if v confirm invalid;then exit 1;fi
 v confirm "$(cat code)"
 v health
+pid=$(sudo systemctl show -p MainPID vps-security-journal.service)
+bash installer --mode docker >repeat
+test "$pid" = "$(sudo systemctl show -p MainPID vps-security-journal.service)"
+v status |grep '"mode":"host"' |grep '"generation":1'
 v ban 192.0.2.88 --for 30m
 v list block add 192.0.2.22 --safe |grep '"pending":true'
 GUEST
