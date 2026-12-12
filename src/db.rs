@@ -95,18 +95,34 @@ impl Db {
         tx.commit()?;
         Ok(v)
     }
-    pub fn save(&self, s: &State) -> Result<()> {
-        let prior = self.get::<State>("active")?;
+    fn archive_active(&self) -> Result<()> {
+        if self.get::<State>("active")?.is_some() {
+            self.0.execute(
+                "INSERT INTO snapshots(at,data,sha) SELECT ?,val,sha FROM kv WHERE key='active'",
+                [now()],
+            )?;
+            self.0.execute_batch(
+                "DELETE FROM snapshots WHERE id NOT IN (SELECT id FROM snapshots ORDER BY id DESC LIMIT 5)"
+            )?;
+        }
+        Ok(())
+    }
+    pub fn detach(&self) -> Result<()> {
+        // Uninstalled policy is history only. An installer must never mistake it
+        // for a live policy or inherit temporary trusted clients.
         self.tx(|| {
-            if let Some(old)=prior {
-                let data=serde_json::to_string(&old)?;
-                self.0.execute("INSERT INTO snapshots(at,data,sha) VALUES(?,?,?)",
-                    params![now(),data,hash(data.as_bytes())])?;
-                self.0.execute_batch(
-                    "DELETE FROM snapshots WHERE id NOT IN (SELECT id FROM snapshots ORDER BY id DESC LIMIT 5)"
-                )?;
-            }
-            self.set("active",s)?;
+            self.archive_active()?;
+            self.0.execute_batch(
+                "DELETE FROM kv WHERE key IN ('active','policy','dirty','counters','previous','cursor','last-repair');
+                 DELETE FROM bans; DELETE FROM queue;"
+            )?;
+            Ok(())
+        })
+    }
+    pub fn save(&self, s: &State) -> Result<()> {
+        self.tx(|| {
+            self.archive_active()?;
+            self.set("active", s)?;
             self.save_guard_policy(&s.policy)?;
             self.del("pending")
         })?;
@@ -232,6 +248,29 @@ impl Db {
         Ok(())
     }
 }
+#[test]
+fn detached_policy_is_history_only() -> Result<()> {
+    let db = Db::prepare(Connection::open_in_memory()?)?;
+    let mut state = State::default();
+    state.policy.asns.clear();
+    state.policy.drop_feed = false;
+    db.set("active", &state)?;
+    db.save_guard_policy(&state.policy)?;
+    db.save_ban(&Ban {
+        network: net("192.0.2.8")?,
+        kind: "trust".into(),
+        until: now() + 600,
+    })?;
+    db.detach()?;
+    db.detach()?;
+    assert!(db.get::<State>("active")?.is_none());
+    assert!(db.get::<Policy>("policy")?.is_none());
+    assert!(db.bans()?.is_empty());
+    assert_eq!(db.revision(1)?.policy, state.policy);
+    assert_eq!(db.history()?.as_array().unwrap().len(), 1);
+    Ok(())
+}
+
 #[test]
 fn integrity() -> Result<()> {
     let db = Db::prepare(Connection::open_in_memory()?)?;

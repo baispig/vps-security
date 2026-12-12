@@ -177,7 +177,7 @@ sudo vps-security rollback
 sudo vps-security uninstall --confirm
 ```
 
-`update` 仅适用于已发布的 v2 标签，要求 root 环境的 GitHub CLI 能下载发布附件并验证构建来源。`rollback` 恢复上次保存的二进制，策略使用 `revert`。卸载移除程序、受管服务和规则、通知凭据，尝试撤销受管内核设置，保留本机数据库。卸载时加 `--purge` 会清除数据库和状态快照。请先解决待确认的变更。
+`update` 仅适用于已发布的 v2 标签，要求 root 环境的 GitHub CLI 能下载发布附件并验证构建来源。`rollback` 恢复上次保存的二进制，策略使用 `revert`。卸载移除程序、受管服务和规则、通知凭据，尝试撤销受管内核设置。默认将原策略归档到本机数据库，保留历史记录，清除临时封禁和临时信任。重装后重新初始化并确认，必要时用 `history` 查看旧版本，再用 `revert` 恢复。卸载时加 `--purge` 会清除数据库和状态快照。请先解决待确认的变更。
 
 ## 开发与测试
 

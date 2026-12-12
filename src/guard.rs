@@ -78,7 +78,7 @@ pub fn manual(db: &Db, kind: &str, ip: IpAddr, ttl: Option<i64>) -> Result<()> {
 fn penalty(times: i64) -> i64 {
     [3600, 21600, 86400, 604800, 2592000][times.clamp(0, 4) as usize]
 }
-fn decide(db: &Db, p: &Policy, ip: IpAddr, at: i64) -> Result<Option<Ban>> {
+pub(crate) fn decide(db: &Db, p: &Policy, ip: IpAddr, at: i64) -> Result<Option<Ban>> {
     if !p.guard || now() - at > 600 {
         return Ok(None);
     }

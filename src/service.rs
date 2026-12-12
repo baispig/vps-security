@@ -220,13 +220,20 @@ pub fn uninstall(db: &Db, purge: bool) -> Result<Value> {
     if Path::new(TOKEN).exists() {
         fs::remove_file(TOKEN)?;
     }
-    db.0.execute("DELETE FROM queue", [])?;
-    remove_files()?;
     if Path::new(OLD).is_file()
         && db.get::<String>("previous")?.as_ref() == Some(&hash(&fs::read(OLD)?))
     {
         fs::remove_file(OLD)?;
     }
+    let mirror = format!("{ROOT}/verified.json");
+    if Path::new(&mirror).exists() {
+        fs::remove_file(mirror)?;
+    }
+    if !purge {
+        db.detach()?;
+    }
+    remove_files()?;
+    db.del("binary")?;
     let _ = fs::remove_file("/run/vps-security/status.json");
     if purge {
         for name in ["state.db", "state.db-shm", "state.db-wal", "verified.json"] {

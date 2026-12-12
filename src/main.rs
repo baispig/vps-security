@@ -102,6 +102,25 @@ mod kernel_tests {
         s.policy.allow = vec![net("192.0.2.6")?];
         firewall::apply(&mut s, &[], true)?;
         assert_eq!(firewall::status(&s)?, "enforce");
+        let db = Db::prepare(rusqlite::Connection::open_in_memory()?)?;
+        s.policy.ipv6_prefix = 64;
+        for src in ["192.0.2.91", "2001:db8:feed::99"] {
+            let ip: IpAddr = src.parse()?;
+            let at = now();
+            let scope = s.policy.scope(ip);
+            for _ in 0..4 {
+                db.event(at, "failed", &scope.to_string(), 0)?;
+            }
+            assert!(guard::decide(&db, &s.policy, ip, at)?.is_none());
+            db.event(at, "failed", &scope.to_string(), 0)?;
+            let ban = guard::decide(&db, &s.policy, ip, at)?.context("missing SSH ban")?;
+            assert_eq!(ban.network, scope);
+            guard::change(&db, &ban)?;
+            assert!(firewall::timed_matches(&db.bans()?)?);
+            assert!(guard::decide(&db, &s.policy, ip, at)?.is_none());
+            guard::change(&db, &Ban { until: 0, ..ban })?;
+            assert!(firewall::timed_matches(&db.bans()?)?);
+        }
         firewall::remove()?;
         Ok(())
     }
@@ -291,12 +310,6 @@ fn policy_change(db: &Db, mut p: Policy, commit: bool, safe: bool, accept: bool)
     policy::ready(db)?;
     let old = db.get::<State>("active")?;
     let base = old.as_ref().map_or(0, |s| s.generation);
-    if !commit {
-        return policy::preview(old.as_ref(), &p);
-    }
-    if p.dshield && !accept && !old.as_ref().is_some_and(|s| s.policy.dshield) {
-        bail!("review DShield noncommercial terms; add --accept-dshield")
-    }
     p.allow.sort();
     p.allow.dedup();
     p.block.sort();
@@ -305,6 +318,12 @@ fn policy_change(db: &Db, mut p: Policy, commit: bool, safe: bool, accept: bool)
     p.ports.dedup();
     p.asns.sort();
     p.asns.dedup();
+    if !commit {
+        return policy::preview(old.as_ref(), &p);
+    }
+    if p.dshield && !accept && !old.as_ref().is_some_and(|s| s.policy.dshield) {
+        bail!("review DShield noncommercial terms; add --accept-dshield")
+    }
     let state = if let Some(prev) = old.as_ref().filter(|s| s.policy.sources() == p.sources()) {
         p.validate()?;
         State {
@@ -389,7 +408,16 @@ fn execute(db: &Db, act: Action, language: &str) -> Result<Value> {
             }
             policy_change(db, p, true, safe, false)
         }
-        Plan { file } => policy_change(db, load_toml(&file)?, false, false, false),
+        Plan { file } => execute(
+            db,
+            Apply {
+                file,
+                commit: false,
+                safe: false,
+                accept_dshield: false,
+            },
+            language,
+        ),
         Apply {
             file,
             commit,

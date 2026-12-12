@@ -3,7 +3,7 @@
 set -euo pipefail
 bin=$(realpath "$1")
 if [[ $# == 1 ]]; then
-  exec unshare --net --mount --propagation private "$0" "$bin" isolated
+  exec unshare --net --mount --propagation private bash "$0" "$bin" isolated
 fi
 [[ "$2" == isolated && "$(readlink /proc/self/ns/net)" != "$(readlink /proc/1/ns/net)" ]]
 [[ "$(readlink /proc/self/ns/mnt)" != "$(readlink /proc/1/ns/mnt)" ]]
@@ -13,7 +13,7 @@ mount -t tmpfs tmpfs /run
 unset SSH_CONNECTION
 tmp=$(mktemp -d)
 pids=()
-cleanup(){ for pid in "§{pids[@]}"; do kill "$pid" 2>/dev/null || :; done; rm -f "$tmp/rules.toml"; rmdir "$tmp"; }
+cleanup(){ for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null || :; done; wait || :; rm -f "$tmp/rules.toml"; rmdir "$tmp"; }
 trap cleanup EXIT
 start_node(){
   unshare --net sleep 240 &
