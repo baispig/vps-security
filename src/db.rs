@@ -68,6 +68,20 @@ impl Db {
         self.0.execute("DELETE FROM kv WHERE key=?", [k])?;
         Ok(())
     }
+    // Point updates need trusted ranges and SSH settings only. Avoid decoding
+    // a potentially very large static deny list for each authentication event.
+    pub fn save_guard_policy(&self, policy: &Policy) -> Result<()> {
+        let mut projection = policy.clone();
+        projection.block = Vec::new();
+        self.set("policy", &projection)
+    }
+    pub fn has_ban(&self, b: &Ban) -> Result<bool> {
+        Ok(self.0.query_row(
+            "SELECT EXISTS(SELECT 1 FROM bans WHERE kind=? AND net=? AND until>?)",
+            params![b.kind, b.network.to_string(), now()],
+            |r| r.get(0),
+        )?)
+    }
     pub fn state(&self) -> Result<State> {
         let s: State = self
             .get("active")?
@@ -83,11 +97,19 @@ impl Db {
     }
     pub fn save(&self, s: &State) -> Result<()> {
         let prior = self.get::<State>("active")?;
-        self.tx(||{
- if let Some(old)=prior{let data=serde_json::to_string(&old)?; self.0.execute("INSERT INTO snapshots(at,data,sha) VALUES(?,?,?)",params![now(),data,hash(data.as_bytes())])?;
- self.0.execute_batch("DELETE FROM snapshots WHERE id NOT IN (SELECT id FROM snapshots ORDER BY id DESC LIMIT 5)")?;}
- self.set("active",s)?; self.set("policy",&s.policy)?; self.del("pending")?;
- Ok(())})?;
+        self.tx(|| {
+            if let Some(old)=prior {
+                let data=serde_json::to_string(&old)?;
+                self.0.execute("INSERT INTO snapshots(at,data,sha) VALUES(?,?,?)",
+                    params![now(),data,hash(data.as_bytes())])?;
+                self.0.execute_batch(
+                    "DELETE FROM snapshots WHERE id NOT IN (SELECT id FROM snapshots ORDER BY id DESC LIMIT 5)"
+                )?;
+            }
+            self.set("active",s)?;
+            self.save_guard_policy(&s.policy)?;
+            self.del("pending")
+        })?;
         self.mirror(s)
     }
     pub fn mirror(&self, s: &State) -> Result<()> {
@@ -221,5 +243,30 @@ fn integrity() -> Result<()> {
         bail!("rollback")
     });
     assert!(db.get::<String>("b")?.is_none());
+    Ok(())
+}
+
+#[test]
+fn point_update_projection() -> Result<()> {
+    let db = Db::prepare(Connection::open_in_memory()?)?;
+    let p = Policy {
+        block: vec![net("192.0.2.1")?],
+        allow: vec![net("192.0.2.9")?],
+        ..Policy::default()
+    };
+    db.save_guard_policy(&p)?;
+    let projected: Policy = db.get("policy")?.unwrap();
+    assert!(projected.block.is_empty());
+    assert_eq!(projected.allow, p.allow);
+    let mut b = Ban {
+        network: net("2001:db8::9")?,
+        kind: "manual".into(),
+        until: now() + 20,
+    };
+    db.save_ban(&b)?;
+    assert!(db.has_ban(&b)?);
+    b.until = 0;
+    db.save_ban(&b)?;
+    assert!(!db.has_ban(&b)?);
     Ok(())
 }

@@ -1,7 +1,7 @@
 use crate::*;
-use chrono::NaiveDateTime;
 use std::collections::BTreeMap;
 use std::{io::Read, os::unix::process::CommandExt, process::Stdio};
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 fn endpoint(name: &str) -> Result<String> {
     match name {
@@ -82,12 +82,9 @@ fn published(v: &Value) -> Result<i64> {
     if let Ok(n) = s.parse::<i64>() {
         return Ok(n);
     }
-    if let Ok(t) = chrono::DateTime::parse_from_rfc3339(s) {
-        return Ok(t.timestamp());
-    }
-    Ok(NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f")?
-        .and_utc()
-        .timestamp())
+    Ok(OffsetDateTime::parse(s, &Rfc3339)
+        .or_else(|_| OffsetDateTime::parse(&format!("{s}Z"), &Rfc3339))?
+        .unix_timestamp())
 }
 fn public(n: IpNet, ver: u8) -> Result<bool> {
     ensure!(
@@ -311,4 +308,24 @@ fn drift() {
     };
     assert!(altered(&f("1.1.1.0/24"), &f("1.0.0.0/8")));
     assert!(!altered(&f("1.1.1.0/24"), &f("1.1.2.0/24")));
+}
+
+#[test]
+fn feed_times_and_drop_metadata() -> Result<()> {
+    let t = published(&json!("2026-12-12T16:00:00"))?;
+    assert_eq!(t, published(&json!("2026-12-13T00:00:00+08:00"))?);
+    assert_eq!(t, published(&json!("2026-12-12T16:00:00.000000Z"))?);
+    let data = |date: i64, records: u64| {
+        format!(
+            "{}\n{}\n",
+            json!({"cidr":"1.1.1.0/24"}),
+            json!({
+        "type":"metadata","records":records,"timestamp":date,"copyright":"test fixture"})
+        )
+    };
+    assert!(parse("DROP4", data(now(), 1).as_bytes()).is_ok());
+    assert!(parse("DROP6", data(now(), 1).as_bytes()).is_err());
+    assert!(parse("DROP4", data(1, 1).as_bytes()).is_err());
+    assert!(parse("DROP4", data(now(), 2).as_bytes()).is_err());
+    Ok(())
 }

@@ -20,7 +20,7 @@ const ROOT: &str = "/var/lib/vps-guard";
 const TOKEN: &str = "/etc/vps-security/telegram.json";
 const SYSCTL: &str = "/etc/sysctl.d/94-vps-security.conf";
 fn now() -> i64 {
-    chrono::Utc::now().timestamp()
+    time::OffsetDateTime::now_utc().unix_timestamp()
 }
 fn hash(data: &[u8]) -> String {
     format!("{:x}", Sha256::digest(data))

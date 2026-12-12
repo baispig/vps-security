@@ -1,9 +1,9 @@
 use crate::*;
 use rusqlite::{OptionalExtension, params};
 pub fn day(stamp: i64) -> String {
-    chrono::DateTime::from_timestamp(stamp, 0)
-        .unwrap_or_default()
-        .format("%F")
+    time::OffsetDateTime::from_unix_timestamp(stamp)
+        .unwrap_or(time::OffsetDateTime::UNIX_EPOCH)
+        .date()
         .to_string()
 }
 fn delta(n: i64, prev: i64) -> i64 {

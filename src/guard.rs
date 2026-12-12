@@ -26,10 +26,7 @@ pub fn allowed(p: &Policy, bans: &[Ban], ip: IpAddr) -> bool {
 }
 pub fn change(db: &Db, b: &Ban) -> Result<()> {
     let set = b.set()?;
-    let others = db.bans()?;
-    let existing = others
-        .iter()
-        .any(|x| x.network == b.network && x.kind == b.kind);
+    let existing = db.has_ban(b)?;
     ensure!(existing || b.until > now(), "no active entry in {set}");
     // The database is authoritative. A crash between the two writes leaves
     // a durable dirty bit. Replay is scoped to the timed sets only.

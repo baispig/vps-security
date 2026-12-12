@@ -253,7 +253,7 @@ pub fn health(db: &Db, repair: bool, automatic: bool) -> Result<Value> {
                 "cannot verify mirror"
             );
             db.set("active", &s)?;
-            db.set("policy", &s.policy)?;
+            db.save_guard_policy(&s.policy)?;
             s
         }
         Err(e) => return Err(e),
