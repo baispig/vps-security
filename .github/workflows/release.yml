@@ -33,6 +33,8 @@ jobs:
           test -s dist/vps-security-aarch64-linux-musl
           chmod +x dist/vps-security-x86_64-linux-musl
           test "$(dist/vps-security-x86_64-linux-musl --version)" = "vps-security $version"
+          test -s "docs/releases/$GITHUB_REF_NAME.md"
+          grep -Fxq "tag=$GITHUB_REF_NAME" scripts/install.sh
           cp scripts/install.sh dist/
       - uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56
         with:
@@ -49,4 +51,4 @@ jobs:
       - name: Publish only the tested artifacts
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" --verify-tag --title "VPS Security $GITHUB_REF_NAME" --generate-notes dist/*
+        run: gh release create "$GITHUB_REF_NAME" --verify-tag --title "VPS Security $GITHUB_REF_NAME" --latest --notes-file "docs/releases/$GITHUB_REF_NAME.md" dist/*

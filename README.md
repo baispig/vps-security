@@ -1,10 +1,12 @@
 # VPS Security 2.0 · Rust
 
-[![Rust CI](https://github.com/baispig/vps-security/actions/workflows/ci.yml/badge.svg?branch=v2)](https://github.com/baispig/vps-security/actions/workflows/ci.yml?query=branch%3Av2)
+[![Rust CI](https://github.com/baispig/vps-security/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/baispig/vps-security/actions/workflows/ci.yml?query=branch%3Amain)
 
 面向 Linux VPS 和容器宿主机的本地入站防护工具。核心为一个静态 Rust 二进制，含终端仪表盘、SQLite、SSH 日志分析、双栈封禁和系统巡检。无需 Python、Fail2ban 或 Web 管理端口。程序按需调用系统提供的 nftables、systemd、OpenSSH 及运维工具。
 
-**当前为 v2 开发分支。** 正式版发布以前，下面的源码安装方法和 CI 构建产物可用。请先在有控制台入口的测试机验证。v2 采用全新命令、服务、数据目录和策略格式，不读取旧版状态，不提供原地迁移。请勿与其他版本同时部署。不要把旧版的服务、规则或配置复制到本机。
+**[v2.0.0 正式版](https://github.com/baispig/vps-security/releases/tag/v2.0.0)** · [一键安装](#一键安装-v200) · [发布说明](docs/releases/v2.0.0.md)
+
+**从 v1 切换前**，先备份配置，确认云控制台可用，再参照[旧版说明](https://github.com/baispig/vps-security/blob/v1.3.0/README.md)卸载旧版。v2 使用全新的命令、服务、数据目录和策略格式，不读取旧版状态，不支持原地升级或两个版本同时运行。请在新策略中重新核对白名单、管理地址和转发端口。
 
 [安装](#安装) · [防误封](#防误封) · [日常管理](#日常管理) · [防护等级](#防护等级) · [名单](#名单与更新) · [策略](#策略与迁移) · [SSH](#ssh-防护) · [巡检](#巡检和通知) · [诊断](#诊断和恢复) · [开发与测试](#开发与测试)
 
@@ -12,33 +14,50 @@
 
 目标发行版为 Debian 12 / 13、Ubuntu 22.04 / 24.04 / 26.04 和 openSUSE Leap 16.0 / 16.1。构建架构为 x86_64 和 aarch64。完整安装需要运行中的 systemd、可用的 systemd journal、具有网络管理权限的 Linux 内核和 nftables。受限容器通常没有这些权限。建议安装 iproute2、coreutils、ca-certificates。SSH 防护依赖 OpenSSH 的认证日志。
 
+### 一键安装 v2.0.0
+
+在普通 Linux VPS 的空目录中执行。需要 Bash、curl、系统证书和 root 或 sudo 权限。安装器会根据架构下载[正式版](https://github.com/baispig/vps-security/releases/tag/v2.0.0)，校验二进制的 SHA-256，并在缺少 nftables 时尝试通过 apt 或 zypper 安装。
+
+```bash
+curl -fsSL --proto '=https' --proto-redir '=https' https://github.com/baispig/vps-security/releases/download/v2.0.0/install.sh -o vps-security-install.sh && bash vps-security-install.sh --mode host
+```
+
+**保留原 SSH 窗口，120 秒内新开一条独立 SSH 连接。** 检查访问正常后，在新连接中执行以下命令。超时未确认时，恢复定时器会尝试撤销本次策略。详见[防误封](#防误封)。
+
+```bash
+sudo vps-security status
+sudo vps-security confirm
+sudo vps-security health
+```
+
+默认拦截 Oracle AS31898 和 Spamhaus DROP 双栈名单。AS31898 也有正常用户。如果你的管理、代理、监控或业务流量经过该网络，可在首次安装命令末尾加 `--observe`，先观察命中情况。SSH 自动封禁、主机加固、推送和自愈默认关闭。
+
+- Docker 或 Podman 宿主机可将 `--mode host` 替换为 `--mode docker` 或 `--mode podman`，额外保护经过 DNAT 的 TCP 80 和 443。请先确认实际端口映射。
+- `--mode auto` 依据本地容器引擎套接字选择模式，无法识别时使用 host。
+- 安装器在 `/usr/local/sbin/vps-security` 部署程序和受管服务，首次执行 `init --safe`。已有 v2 策略会保留。安装后运行 `sudo vps-security` 进入菜单。
+
+### 核验构建来源后安装
+
+如需在运行安装脚本前校验来源，可使用下面这组命令**替代**上方的一键安装。准备支持 [gh attestation verify](https://cli.github.com/manual/gh_attestation_verify) 和 `--source-ref` 的 GitHub CLI 并登录。第一步校验脚本，安装器随后也会校验二进制的构建来源。安装后仍需按上方步骤确认。
+
+```bash
+curl -fsSL --proto '=https' --proto-redir '=https' https://github.com/baispig/vps-security/releases/download/v2.0.0/install.sh -o vps-security-install.sh && \
+  gh attestation verify vps-security-install.sh --repo baispig/vps-security --signer-workflow baispig/vps-security/.github/workflows/release.yml --source-ref refs/tags/v2.0.0 && \
+  VPS_VERIFY_ATTESTATION=1 bash vps-security-install.sh --mode host
+```
+
 ### 从源码安装
 
 准备 Rust 1.91.1 或更新版本、C 编译器、Git 和常规 Linux 开发工具。使用普通用户编译。安装脚本在需要时通过 sudo 提权，缺少 nftables 时尝试通过 apt 或 zypper 安装。
 
 ```bash
-git clone --branch v2 --single-branch https://github.com/baispig/vps-security.git
+git clone --branch v2.0.0 --single-branch https://github.com/baispig/vps-security.git
 cd vps-security
 cargo build --release --locked
 VPS_LOCAL_BINARY="$PWD/target/release/vps-security" bash scripts/install.sh --mode host
 ```
 
 已有可信二进制时可将 `VPS_LOCAL_BINARY` 指向该文件，跳过编译。只对自行构建或已核实来源的文件使用此变量。源代码构建默认使用本机 libc，CI 发布构建使用 musl。Docker 宿主机将 `--mode host` 换成 `--mode docker`。离线试用可加 `--offline`，此时不会下载或启用任何外部名单。
-
-### 发布后的安装入口
-
-只有在 [Releases](https://github.com/baispig/vps-security/releases) 出现对应的 v2.0.0 正式版后才使用下方命令。安装器校验发布文件中的 SHA-256。若本机安装了支持 `gh attestation verify` 及 `--source-ref` 的新版 GitHub CLI，可先核验安装器，再用 `VPS_VERIFY_ATTESTATION=1` 核验二进制来源。源码安装无需 GitHub 登录。
-
-```bash
-curl -fsSL --proto '=https' --proto-redir '=https' https://github.com/baispig/vps-security/releases/download/v2.0.0/install.sh -o install.sh && bash install.sh --mode host
-```
-
-```bash
-gh attestation verify install.sh --repo baispig/vps-security --signer-workflow baispig/vps-security/.github/workflows/release.yml --source-ref refs/tags/v2.0.0
-VPS_VERIFY_ATTESTATION=1 bash install.sh --mode host
-```
-
-安装器会安装 `/usr/local/sbin/vps-security` 和受管服务，然后首次执行 `init --safe`。默认启用 Oracle AS31898 和 Spamhaus DROP 双栈过滤，未启用 SSH 自动封禁、主机加固、外部告警或自愈。AS31898 包含正常用户，依赖该网络的管理入口、代理、监控或业务请先使用 `--observe`。选择 `auto` 模式时通过本机 Docker / Podman 套接字识别容器环境，无法识别时使用 host。确认实际端口映射后再应用。
 
 ## 防误封
 
