@@ -1,0 +1,52 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify script, documentation and checksum
+        run: |
+          set -euo pipefail
+          sh -n vps-security.sh
+          bash -n vps-security.sh
+          sha256sum --strict -c SHA256SUMS
+          grep -Fq "$(sha256sum vps-security.sh)" README.md
+          python3 -I tests/test_security.py
+
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        image:
+          - debian:12
+          - debian:13
+          - ubuntu:22.04
+          - ubuntu:24.04
+          - ubuntu:26.04
+          - opensuse/leap:16.0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run offline tests with real nftables in an isolated container
+        env:
+          IMAGE: ${{ matrix.image }}
+        run: |
+          set -euo pipefail
+          docker run --rm --cap-add NET_ADMIN -e TEST_ISOLATED_NFT=1 \
+            --mount "type=bind,src=$PWD,dst=/src,readonly" \
+            "$IMAGE" sh /src/tests/container.sh
