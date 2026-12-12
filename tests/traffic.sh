@@ -76,8 +76,10 @@ probe(){
 # Simulate a local SSH listener with established traffic on port 8080.
 v init --mode docker --offline --ssh-port 8080
 v export >"$tmp/rules.toml"
-sed -i 's/^guard = false$/guard = true/' "$tmp/rules.toml"
-v apply "$tmp/rules.toml" --commit
+sed -i 's/^profile = .*/profile = "custom"/' "$tmp/rules.toml"
+printf '\nrate=false\nguard=true\nheal=false\nharden=false\nobserve=false\n' >>"$tmp/rules.toml"
+digest=$(v plan "$tmp/rules.toml" |sed -n 's/.*"policy_digest":"\([a-f0-9]*\)".*/\1/p')
+v apply "$tmp/rules.toml" --commit --digest "$digest"
 mkfifo "$tmp/stream"
 received(){
   for i in {1..40}; do
@@ -98,7 +100,7 @@ for family in 4 6; do
   received initial
   # Insert a fixture in this isolated namespace. New connections must be
   # denied at the SSH port only. The existing stream must still carry data.
-  nft "add element inet vps_guard auto$family { $src timeout 30s }"
+  nft "add element inet vps_guard3 auto$family { $src timeout 30s }"
   echo established >&3
   received established
   exec 3>&-
@@ -109,7 +111,7 @@ for family in 4 6; do
   v trust "$src" --for 30s
   probe pass "$dst" 8080
   v trust "$src" --revoke
-  nft "delete element inet vps_guard auto$family { $src }"
+  nft "delete element inet vps_guard3 auto$family { $src }"
   echo "PASS IPv$family established stream, SSH-only ban and temporary trust"
   v ban "$src" --for 5s
   for port in 8080 443; do probe drop "$dst" "$port"; done

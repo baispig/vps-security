@@ -8,6 +8,10 @@ pub struct Pending {
     pub remote: bool,
     pub boot: String,
     pub previous_live: bool,
+    pub archive: bool,
+    pub replace_allow: bool,
+    pub digest: String,
+    pub confirmation: String,
 }
 fn ticks() -> Result<u64> {
     let up = fs::read_to_string("/proc/uptime")?;
@@ -38,23 +42,21 @@ pub fn session() -> Option<u64> {
     }
     None
 }
-fn boot() -> Result<String> {
+pub fn boot() -> Result<String> {
     Ok(fs::read_to_string("/proc/sys/kernel/random/boot_id")?
         .trim()
         .into())
 }
-fn active_timer() -> bool {
+fn active_watcher() -> bool {
     capture(
         "systemctl",
-        &["is-active", "--quiet", "vps-security-recovery.timer"],
+        &["is-active", "--quiet", "vps-security-recovery.path"],
     )
     .is_some()
 }
 pub fn ready(db: &Db) -> Result<()> {
-    ensure!(
-        db.get::<Pending>("pending")?.is_none(),
-        "change pending: confirm or cancel"
-    );
+    ensure!(!db.has("maintenance")?, "maintenance in progress");
+    ensure!(!db.has("pending")?, "change pending: confirm or cancel");
     Ok(())
 }
 fn update_only(a: &Policy, b: &Policy) -> bool {
@@ -79,7 +81,7 @@ pub fn preview(old: Option<&State>, new: &Policy) -> Result<Value> {
         }
     }
     Ok(
-        json!({"changes":changed,"sources":new.sources(),"remote_confirmation":peer().is_some()||session().is_some(),"apply":false}),
+        json!({"base_generation":old.map_or(0,|s|s.generation),"policy_digest":new.digest(old.map_or(0,|s|s.generation))?,"changes":changed,"sources":new.sources(),"remote_confirmation":peer().is_some()||session().is_some(),"apply":false}),
     )
 }
 pub fn stage(db: &Db, mut next: State, base: u64, background: bool, safe: bool) -> Result<Value> {
@@ -88,24 +90,52 @@ pub fn stage(db: &Db, mut next: State, base: u64, background: bool, safe: bool) 
     ready(db)?;
     let old = db.get::<State>("active")?;
     ensure!(
+        old.is_some() || (!db.has("head")? && base == 0),
+        "inconsistent active state, run health --repair"
+    );
+    ensure!(db.generation()? == base, "stale base generation");
+    ensure!(
         old.as_ref().map_or(0, |s| s.generation) == base,
         "concurrent policy change; retry"
     );
+    if let Some(prior) = &old {
+        ensure!(
+            db.index_matches(prior)?,
+            "active index broken, run health --repair"
+        );
+        if prior.policy == next.policy && prior.stale == next.stale && prior.feeds == next.feeds {
+            ensure!(
+                matches!(firewall::status(prior)?, "enforce" | "observe"),
+                "drift, check health"
+            );
+            return Ok(json!({"unchanged":true,"generation":base,"pending":false}));
+        }
+    }
     let live = firewall::exists()?;
+    let point = old
+        .as_ref()
+        .filter(|_| live)
+        .and_then(|s| firewall::point(s, &next));
     if live {
         let s = old.as_ref().context("foreign table, inspect ownership")?;
         ensure!(
-            matches!(firewall::status(s)?, "observe" | "enforce"),
+            matches!(
+                if point.is_some() {
+                    firewall::structure(&db.head()?)?
+                } else {
+                    firewall::status(s)?
+                },
+                "observe" | "enforce"
+            ),
             "kernel rules changed; inspect health first"
         )
     }
-    let remote = !background && (session().is_some() || peer().is_some());
+    let remote = session().is_some() || peer().is_some();
     let wait = remote || safe;
     if wait {
-        ensure!(active_timer(), "start the recovery timer first")
+        ensure!(active_watcher(), "start the recovery watcher first")
     }
     if let Some((ip, port)) = peer()
-        && !background
         && !next.policy.observe
     {
         let v = explain(&next, &db.bans()?, ip, port, false);
@@ -129,6 +159,16 @@ pub fn stage(db: &Db, mut next: State, base: u64, background: bool, safe: bool) 
     }
     next.generation = base + 1;
     let mut pending = Pending {
+        digest: next.policy.digest(base)?,
+        confirmation: fs::read_to_string("/proc/sys/kernel/random/uuid")?
+            .chars()
+            .filter(char::is_ascii_hexdigit)
+            .take(12)
+            .collect(),
+        archive: !background,
+        replace_allow: old
+            .as_ref()
+            .is_none_or(|s| s.policy.allow != next.policy.allow),
         next,
         remote,
         previous_live: live,
@@ -136,17 +176,26 @@ pub fn stage(db: &Db, mut next: State, base: u64, background: bool, safe: bool) 
         tick: ticks()?,
         deadline: now() + 120,
     };
+    atomic(&format!("{ROOT}/recover"), b"pending", 0o600)?;
     db.set("pending", &pending)?;
     let applied = (|| -> Result<()> {
-        firewall::apply(&mut pending.next, &db.bans()?, incremental)?;
+        if let Some((name, ip, add)) = point {
+            netlink::static_point(name, ip, add)?;
+            pending.next.kernel = old.as_ref().context("base")?.kernel.clone();
+        } else if incremental {
+            firewall::patch(old.as_ref().context("missing base")?, &mut pending.next)?;
+        } else {
+            firewall::apply(&mut pending.next, &db.bans()?)?;
+        }
         if !incremental {
             db.set("counters", &(0i64, 0i64))?;
         }
         pending.tick = ticks()?;
         pending.deadline = now() + 120;
-        db.set("pending", &pending)?;
-        if !wait {
-            commit(db, &pending)?;
+        if wait {
+            db.set("pending", &pending)?;
+        } else {
+            commit(db, &pending, point.is_some())?;
         }
         Ok(())
     })();
@@ -157,49 +206,73 @@ pub fn stage(db: &Db, mut next: State, base: u64, background: bool, safe: bool) 
         return Err(e);
     }
     Ok(
-        json!({"generation":pending.next.generation,"pending":wait,"until":if wait{Some(pending.deadline)}else{None},
- "cached_sources":pending.next.stale,"next":if wait{"Open a NEW SSH connection, run vps-security confirm within 120s / 请新开 SSH 连接并确认"}else{"committed"}}),
+        json!({"confirmation_code":if wait{Some(&pending.confirmation)}else{None},"policy_digest":pending.digest,"generation":pending.next.generation,"pending":wait,"until":if wait{Some(pending.deadline)}else{None},
+ "cached_sources":pending.next.stale,"next":if wait{"Open a NEW SSH connection, run vps-security confirm <confirmation_code> within 120s / 请新开 SSH 连接并确认"}else{"committed"}}),
     )
 }
-fn commit(db: &Db, p: &Pending) -> Result<()> {
+fn commit(db: &Db, p: &Pending, acknowledged: bool) -> Result<()> {
     ensure!(
-        matches!(firewall::status(&p.next)?, "observe" | "enforce"),
+        matches!(
+            if acknowledged {
+                firewall::structure(&db::Head::from_state(&p.next))?
+            } else {
+                firewall::status(&p.next)?
+            },
+            "observe" | "enforce"
+        ),
         "staged firewall failed verification"
     );
-    let before: host::Baseline = db.get("sysctl")?.unwrap_or_default();
-    let prior = db.get::<State>("active")?.is_some_and(|s| s.policy.harden);
-    let after = if prior != p.next.policy.harden {
-        host::transition(&before, p.next.policy.harden)?
-    } else {
-        before.clone()
-    };
-    db.set("sysctl", &after)?;
-    if let Err(e) = db.save(&p.next) {
-        if db.get::<Pending>("pending")?.is_some() && prior != p.next.policy.harden {
-            db.set("sysctl", &host::transition(&after, prior)?)?;
-        }
-        return Err(e);
+    if !acknowledged {
+        ensure!(
+            p.next.policy.digest(p.next.generation - 1)? == p.digest,
+            "policy digest mismatch"
+        );
     }
+    let before: host::Baseline = db.get("sysctl")?.unwrap_or_default();
+    let prior = db.has("active")? && db.head()?.policy.harden;
+    if prior != p.next.policy.harden {
+        let next = host::plan(&before, p.next.policy.harden)?;
+        db.set("sysctl-intent", &(&before, &next))?;
+        host::transition(&before, &next)?;
+    }
+    // Nothing after save may turn an acknowledged commit into an ambiguous failure.
+    db.save(&p.next, p.archive, p.replace_allow)?;
+    let _ = fs::remove_file(format!("{ROOT}/recover"));
     if !p.next.stale.is_empty() {
-        db.alert("stale", "Some feed snapshots are stale")?;
+        let _ = db.alert("stale", "Some feed snapshots are stale");
     }
     Ok(())
 }
 fn undo(db: &Db, p: &Pending) -> Result<()> {
+    if let Some((before, next)) = db.get::<(host::Baseline, host::Baseline)>("sysctl-intent")? {
+        host::transition(&next, &before).context("manual recovery needed: sysctl rollback")?;
+    }
     if let Some(mut before) = db.get::<State>("active")?
         && p.previous_live
     {
         before.valid()?;
-        firewall::apply(&mut before, &db.bans()?, false)?;
-        db.set("active", &before)?;
+        firewall::apply(&mut before, &db.bans()?)?;
+        ensure!(
+            matches!(firewall::status(&before)?, "enforce" | "observe")
+                && firewall::timed_matches(&db.bans()?)?,
+            "rollback failed kernel verification"
+        );
+        if db.head()?.kernel != before.kernel {
+            db.republish(&before)?;
+        }
     } else if firewall::exists()? {
         firewall::remove()?;
     }
     db.set("counters", &(0i64, 0i64))?;
-    db.del("pending")?;
+    db.tx(|| {
+        db.del("sysctl-intent")?;
+        db.del("pending")?;
+        db.set("receipt", &(p.next.generation, "rolled_back", now()))
+    })?;
+    let _ = fs::remove_file(format!("{ROOT}/recover"));
     Ok(())
 }
-pub fn finish(db: &Db, action: &str) -> Result<Value> {
+pub fn finish(db: &Db, action: &str, code: Option<&str>) -> Result<Value> {
     let _write = db::lock()?;
     if let Some(p) = db.get::<Pending>("pending")? {
         let expired = p.boot != boot()?
@@ -212,13 +285,17 @@ pub fn finish(db: &Db, action: &str) -> Result<Value> {
             return Ok(json!({"rolled_back":true}));
         }
         if action == "confirm" {
+            ensure!(
+                code == Some(p.confirmation.as_str()) && p.confirmation.len() == 12,
+                "confirmation code mismatch"
+            );
             if p.remote {
                 ensure!(
                     session().is_some_and(|start| start > p.tick),
                     "use a fresh SSH transport created AFTER the change"
                 );
             }
-            if let Err(e) = commit(db, &p) {
+            if let Err(e) = commit(db, &p, false) {
                 if db.get::<Pending>("pending")?.is_some() {
                     undo(db, &p)?
                 }
@@ -230,10 +307,23 @@ pub fn finish(db: &Db, action: &str) -> Result<Value> {
         if let Some(mut s) = db.get::<State>("active")? {
             s.valid()?;
             if !firewall::exists()? {
-                firewall::apply(&mut s, &db.bans()?, false)?;
-                db.set("active", &s)?;
+                firewall::apply(&mut s, &db.bans()?)?;
+                if !db.index_matches(&s)? || db.head()?.kernel != s.kernel {
+                    db.republish(&s)?;
+                }
                 db.set("counters", &(0i64, 0i64))?;
             }
+            ensure!(
+                matches!(firewall::status(&s)?, "observe" | "enforce"),
+                "boot rules conflict"
+            );
+            if !firewall::timed_matches(&db.bans()?)? {
+                firewall::reconcile(&db.bans()?)?;
+            }
+            ensure!(
+                firewall::timed_matches(&db.bans()?)?,
+                "expiry verification failed"
+            );
             db.del("dirty")?;
         }
     } else {
@@ -242,24 +332,52 @@ pub fn finish(db: &Db, action: &str) -> Result<Value> {
     Ok(Value::Null)
 }
 pub fn health(db: &Db, repair: bool, automatic: bool) -> Result<Value> {
-    let _write = db::lock()?;
+    // Deep inspections run without the mutation lock. Recheck the revision under
+    // lock only if a write is needed. A racing writer invalidates this observation.
     ready(db)?;
     let mut s = match db.state() {
         Ok(s) => s,
-        Err(e) if repair && !automatic => {
-            let s = db.backup().with_context(|| e.to_string())?;
+        Err(err) if repair && !automatic => {
+            let _lock = db::lock()?;
+            ready(db)?;
+            ensure!(db.state().is_err(), "concurrent recovery");
+            let s = db.backup().with_context(|| err.to_string())?;
             ensure!(
                 matches!(firewall::status(&s)?, "enforce" | "observe" | "missing"),
-                "cannot verify mirror"
+                "mirror not applicable"
             );
-            db.set("active", &s)?;
-            db.save_guard_policy(&s.policy)?;
+            db.republish(&s)?;
             s
         }
         Err(e) => return Err(e),
     };
+    let g = s.generation;
+    let dynamic = db.get::<u64>("dynamic")?;
     let mut status = firewall::status(&s)?;
     let mut issues = vec![];
+    let index = db.index_matches(&s).unwrap_or(false);
+    let mirror = db
+        .mirror_data()
+        .is_ok_and(|data| serde_json::to_vec(&s).is_ok_and(|v| v == data));
+    if !index || !mirror {
+        if repair && matches!(status, "enforce" | "observe" | "missing") {
+            let _l = db::lock()?;
+            ready(db)?;
+            ensure!(db.state()?.generation == g, "concurrent switch");
+            db.republish(&s)?;
+            ensure!(
+                db.index_matches(&s)? && db.mirror_data()? == serde_json::to_vec(&s)?,
+                "index recovery failed"
+            );
+        } else {
+            if !index {
+                issues.push("SSH index invalid".to_owned())
+            }
+            if !mirror {
+                issues.push("snapshot unavailable".to_owned())
+            }
+        }
+    }
     if status == "missing" && repair && (!automatic || s.policy.heal) {
         let blocked = automatic
             && (now() - db.get::<i64>("last-repair")?.unwrap_or_default() < 3600
@@ -267,31 +385,52 @@ pub fn health(db: &Db, repair: bool, automatic: bool) -> Result<Value> {
                     .iter()
                     .any(|n| n == "ufw" || n == "firewalld"));
         if !blocked {
-            db.set("last-repair", &now())?;
-            firewall::apply(&mut s, &db.bans()?, false)?;
-            db.set("active", &s)?;
-            db.mirror(&s)?;
+            let _l = db::lock()?;
+            ready(db)?;
+            ensure!(
+                db.generation()? == g && !firewall::exists()?,
+                "concurrent repair"
+            );
+            firewall::apply(&mut s, &db.bans()?)?;
+            db.republish(&s)?;
             db.set("counters", &(0i64, 0i64))?;
+            db.set("last-repair", &now())?;
             status = firewall::status(&s)?;
         }
     }
     if !matches!(status, "enforce" | "observe") {
-        issues.push(status.to_string())
-    }
-    if matches!(status, "enforce" | "observe") && !firewall::timed_matches(&db.bans()?)? {
-        issues.push("timed set drift".into());
-        if repair && !automatic {
-            firewall::reconcile(&db.bans()?)?;
-            issues.pop();
+        issues.push(status.to_owned())
+    } else if db.has("dirty")?
+        || !firewall::timed_matches(&db.bans()?)?
+        || db.get::<u64>("dynamic")? != dynamic
+    {
+        // Retry just the timed sets if a point update raced the snapshot.
+        let _l = db::lock()?;
+        ready(db)?;
+        ensure!(db.generation()? == g, "concurrent switch");
+        if repair {
+            if !firewall::timed_matches(&db.bans()?)? {
+                firewall::reconcile(&db.bans()?)?;
+            }
+            ensure!(
+                firewall::timed_matches(&db.bans()?)?,
+                "expiry verification failed"
+            );
+            db.del("dirty")?;
+        } else if db.has("dirty")? || !firewall::timed_matches(&db.bans()?)? {
+            issues.push("timed set drift or recovery pending".to_owned());
         }
     }
-    if db.get::<bool>("dirty")?.unwrap_or(false) {
-        if repair && matches!(status, "enforce" | "observe") {
-            firewall::reconcile(&db.bans()?)?;
-            db.del("dirty")?
-        } else {
-            issues.push("timed sets require replay".into())
-        }
+    if s.policy.harden
+        && (!db
+            .get::<host::Baseline>("sysctl")?
+            .is_some_and(|target| host::matches(&target))
+            || !host::hardened())
+    {
+        issues.push("kernel baseline drift".to_owned())
+    }
+    if db.has("pending")? || db.generation().ok() != Some(g) {
+        issues.push("concurrent change; retry check".to_owned())
     }
     let mut sources = vec![];
     for (name, f) in &s.feeds {
@@ -307,7 +446,7 @@ pub fn health(db: &Db, repair: bool, automatic: bool) -> Result<Value> {
     }
     if Path::new("/run/systemd/system").is_dir() {
         for unit in [
-            "recovery.timer",
+            "recovery.path",
             "monitor.timer",
             "refresh.timer",
             "journal.service",

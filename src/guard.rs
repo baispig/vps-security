@@ -18,13 +18,11 @@ fn login(v: &Value) -> Option<(bool, IpAddr)> {
         caps[2].parse::<IpAddr>().ok()?.to_canonical(),
     ))
 }
-pub fn allowed(p: &Policy, bans: &[Ban], ip: IpAddr) -> bool {
-    p.trusted(ip)
-        || bans
-            .iter()
-            .any(|b| b.kind == "trust" && b.until > now() && b.network.contains(&ip))
-}
 pub fn change(db: &Db, b: &Ban) -> Result<()> {
+    if db.has("dirty")? {
+        firewall::reconcile(&db.bans()?)?;
+        db.del("dirty")?;
+    }
     let set = b.set()?;
     let existing = db.has_ban(b)?;
     ensure!(existing || b.until > now(), "no active entry in {set}");
@@ -32,24 +30,42 @@ pub fn change(db: &Db, b: &Ban) -> Result<()> {
     // a durable dirty bit. Replay is scoped to the timed sets only.
     db.tx(|| {
         db.set("dirty", &true)?;
+        db.set(
+            "dynamic",
+            &(db.get::<u64>("dynamic")?.unwrap_or_default() + 1),
+        )?;
+        if b.kind == "auto" && b.until > now() {
+            db.0.execute(
+                "INSERT INTO penalties VALUES(?,?)",
+                params![b.network.to_string(), now()],
+            )?;
+        }
         db.save_ban(b)
     })?;
-    if let Err(err) = firewall::timed(b, existing) {
+    let applied = {
+        let _gate = db::named_lock("netlink")?;
+        firewall::timed(b, existing)
+    };
+    if let Err(err) = applied {
         eprintln!("point update: {err}; reconciling dynamic sets");
-        firewall::reconcile(&db.bans()?)?;
+        firewall::reconcile(&db.bans()?)
+            .context("saved to database; kernel replay pending, run health --repair")?;
     }
-    db.del("dirty")?;
-    db.event(
-        now(),
-        if b.until > now() { &b.kind } else { "removed" },
-        &b.network.to_string(),
-        (b.until - now()).max(0),
-    )
+    db.tx(|| {
+        db.del("dirty")?;
+        db.event(
+            now(),
+            if b.until > now() { &b.kind } else { "removed" },
+            &b.network.to_string(),
+            (b.until - now()).max(0),
+        )
+    })
+    .context("entry applied; event receipt pending, check bans and health")
 }
-pub fn manual(db: &Db, kind: &str, ip: IpAddr, ttl: Option<i64>) -> Result<()> {
+pub fn manual(db: &Db, kind: &str, ip: IpAddr, ttl: Option<i64>, preview: bool) -> Result<()> {
     let _l = db::lock()?;
     policy::ready(db)?;
-    let p: Policy = db.get("policy")?.context("initialize first")?;
+    let p = db.head()?.policy;
     ensure!(matches!(kind, "manual" | "trust" | "auto"), "unknown kind");
     ensure!(
         !ip.is_multicast() && !ip.is_unspecified(),
@@ -57,12 +73,18 @@ pub fn manual(db: &Db, kind: &str, ip: IpAddr, ttl: Option<i64>) -> Result<()> {
     );
     if ttl.is_some() && kind != "trust" {
         ensure!(
-            kind != "auto" && !p.trusted(ip) && peer().map(|v| v.0) != Some(ip),
+            kind != "auto"
+                && !p.trusted(ip)
+                && !db.whitelisted(ip)?
+                && peer().map(|v| v.0) != Some(ip),
             "protected address or invalid action"
         )
     }
+    if preview {
+        return Ok(());
+    }
     let network = if kind == "auto" {
-        p.scope(ip)
+        db.auto_scope(ip)?.context("no active automatic ban")?
     } else {
         IpNet::from(ip)
     };
@@ -83,24 +105,23 @@ pub(crate) fn decide(db: &Db, p: &Policy, ip: IpAddr, at: i64) -> Result<Option<
         return Ok(None);
     }
     let network = p.scope(ip);
-    let bans = db.bans()?;
-    if allowed(p, &bans, ip)
-        || bans
-            .iter()
-            .any(|b| b.kind == "auto" && b.network.contains(&ip))
-    {
+    if p.trusted(ip) || db.whitelisted(ip)? || db.matches("trust", ip)? || db.matches("auto", ip)? {
         return Ok(None);
     }
     let key = network.to_string();
     let last: i64 = db.0.query_row(
-        "SELECT coalesce(max(at),0) FROM events WHERE kind='auto' AND origin=?",
+        "SELECT coalesce(max(at),0) FROM penalties WHERE origin=?",
         [&key],
         |r| r.get(0),
     )?;
     if db.count("failed", &key, (at - 600).max(last + 1))? < 5 {
         return Ok(None);
     }
-    let times = db.count("auto", &key, at - 31 * 86400)?;
+    let times: i64 = db.0.query_row(
+        "SELECT count(*) FROM penalties WHERE origin=? AND at>=?",
+        params![key, at - 31 * 86400],
+        |r| r.get(0),
+    )?;
     Ok(Some(Ban {
         kind: "auto".into(),
         network,
@@ -118,11 +139,20 @@ fn process(db: &Db, v: Value) -> Result<()> {
         / 1000000;
     let cursor = v["__CURSOR"].as_str().context("journal cursor")?;
     let day = day(stamp);
-    let _l = db::lock()?;
-    let policy = match db.get::<Policy>("policy")? {
-        Some(s) => s,
-        None => return Ok(()),
+    // Keep the cursor unadvanced during a policy switch. The journal buffers
+    // subsequent events until the effective policy is known.
+    let _l = loop {
+        let guard = db::lock()?;
+        if !db.has("pending")? {
+            break guard;
+        }
+        drop(guard);
+        std::thread::sleep(std::time::Duration::from_millis(500));
     };
+    if !db.has("active")? {
+        return Ok(());
+    }
+    let policy = db.head()?.policy;
     let p = &policy;
     let fresh=db.tx(||{
  if db.0.execute("INSERT OR IGNORE INTO cursors VALUES(?,?)",params![cursor,stamp])?==0{return Ok(false)}
@@ -147,7 +177,7 @@ fn process(db: &Db, v: Value) -> Result<()> {
         )?;
     }
     let repeated: i64 = db.0.query_row(
-        "SELECT count(*) FROM events WHERE kind='failed' AND at>?",
+        "SELECT count(*) FROM (SELECT 1 FROM events WHERE kind='failed' AND at>? LIMIT 10)",
         [now() - 300],
         |r| r.get(0),
     )?;
@@ -157,7 +187,6 @@ fn process(db: &Db, v: Value) -> Result<()> {
     Ok(())
 }
 pub fn listen(db: &Db) -> Result<()> {
-    db.0.execute_batch("CREATE TABLE IF NOT EXISTS cursors(cursor TEXT PRIMARY KEY,at INTEGER)")?;
     let mut cmd = Command::new("journalctl");
     cmd.args([
         "-q",
@@ -191,7 +220,10 @@ pub fn listen(db: &Db) -> Result<()> {
         if let Ok(row) = serde_json::from_str(&line)
             && let Err(e) = process(db, row)
         {
-            eprintln!("journal: {e}")
+            eprintln!("journal: {e}");
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e);
         }
     }
     let status = child.wait()?;

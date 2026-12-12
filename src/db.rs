@@ -3,6 +3,39 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::de::DeserializeOwned;
 use std::{fs::File, os::fd::AsRawFd};
 pub struct Db(pub Connection);
+
+#[derive(Debug, serde::Serialize, serde::Deserialize, PartialEq)]
+pub struct Head {
+    pub generation: u64,
+    pub policy: Policy,
+    pub kernel: String,
+    pub stale: usize,
+    pub feeds: usize,
+}
+impl Head {
+    pub fn from_state(s: &State) -> Self {
+        let mut p = s.policy.clone();
+        p.allow = vec![];
+        p.block = vec![];
+        Self {
+            generation: s.generation,
+            policy: p,
+            kernel: s.kernel.clone(),
+            stale: s.stale.len(),
+            feeds: s.feeds.len(),
+        }
+    }
+}
+fn address(ip: IpAddr) -> Vec<u8> {
+    match ip {
+        IpAddr::V4(x) => x.octets().to_vec(),
+        IpAddr::V6(x) => x.octets().to_vec(),
+    }
+}
+pub fn slot(g: u64) -> String {
+    format!("{ROOT}/snapshot-{}.json", g % 2)
+}
+
 pub struct Lock(File);
 impl Drop for Lock {
     fn drop(&mut self) {
@@ -10,11 +43,14 @@ impl Drop for Lock {
     }
 }
 pub fn lock() -> Result<Lock> {
+    named_lock("writer")
+}
+pub fn named_lock(name: &str) -> Result<Lock> {
     let f = File::options()
         .create(true)
         .write(true)
         .truncate(false)
-        .open(format!("{ROOT}/writer.lock"))?;
+        .open(format!("{ROOT}/{name}.lock"))?;
     // SAFETY: the open descriptor lives until the RAII guard is released.
     ensure!(
         unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } == 0,
@@ -29,17 +65,41 @@ impl Db {
     }
     pub fn prepare(c: Connection) -> Result<Self> {
         c.busy_timeout(std::time::Duration::from_secs(5))?;
-        c.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA journal_size_limit=4194304;
- PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF;
+        // A short CLI process should not force a checkpoint at every close.
+        // Retain FULL WAL sync, SQLite auto-checkpoints and monitor checkpoints.
+        c.set_db_config(
+            rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+            true,
+        )?;
+        let version: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version == 0 {
+            ensure!(!c.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table') AND (SELECT user_version FROM pragma_user_version)=0",[],|r|r.get::<_,bool>(0))?, "unknown database, refusing to initialize");
+        } else {
+            ensure!(version == 3, "unsupported database format");
+        }
+        c.execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA journal_size_limit=4194304;
+ PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF;",
+        )?;
+        if version == 3 {
+            return Ok(Self(c));
+        }
+        c.execute_batch("BEGIN IMMEDIATE;
+ CREATE TABLE IF NOT EXISTS allowed(family INTEGER,lo BLOB,hi BLOB,PRIMARY KEY(family,lo)) WITHOUT ROWID;
+ CREATE TABLE IF NOT EXISTS penalties(origin TEXT,at INTEGER);
+ CREATE INDEX IF NOT EXISTS penalties_key ON penalties(origin,at);
  CREATE TABLE IF NOT EXISTS cursors(cursor TEXT PRIMARY KEY,at INTEGER);
  CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY,val TEXT NOT NULL,sha TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS snapshots(id INTEGER PRIMARY KEY AUTOINCREMENT,at INTEGER,data TEXT,sha TEXT);
  CREATE TABLE IF NOT EXISTS bans(kind TEXT,net TEXT,until INTEGER,PRIMARY KEY(kind,net));
  CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY,at INTEGER,kind TEXT,origin TEXT,seconds INTEGER);
  CREATE INDEX IF NOT EXISTS events_ip ON events(origin,kind,at);
+ CREATE INDEX IF NOT EXISTS bans_until ON bans(until);
+ CREATE INDEX IF NOT EXISTS events_kind_time ON events(kind,at);
  CREATE INDEX IF NOT EXISTS events_time ON events(at);
  CREATE TABLE IF NOT EXISTS days(day TEXT PRIMARY KEY,drops INTEGER,observed INTEGER,failed INTEGER,accepted INTEGER,report TEXT);
- CREATE TABLE IF NOT EXISTS queue(key TEXT PRIMARY KEY,body TEXT,created INTEGER,due INTEGER,attempt INTEGER);")?;
+ CREATE TABLE IF NOT EXISTS queue(key TEXT PRIMARY KEY,body TEXT,created INTEGER,due INTEGER,attempt INTEGER);
+ PRAGMA user_version=3; COMMIT;")?;
         Ok(Self(c))
     }
     pub fn get<T: DeserializeOwned>(&self, k: &str) -> Result<Option<T>> {
@@ -68,12 +128,99 @@ impl Db {
         self.0.execute("DELETE FROM kv WHERE key=?", [k])?;
         Ok(())
     }
-    // Point updates need trusted ranges and SSH settings only. Avoid decoding
-    // a potentially very large static deny list for each authentication event.
-    pub fn save_guard_policy(&self, policy: &Policy) -> Result<()> {
-        let mut projection = policy.clone();
-        projection.block = Vec::new();
-        self.set("policy", &projection)
+    pub fn has(&self, k: &str) -> Result<bool> {
+        Ok(self
+            .0
+            .query_row("SELECT EXISTS(SELECT 1 FROM kv WHERE key=?)", [k], |r| {
+                r.get(0)
+            })?)
+    }
+    pub fn generation(&self) -> Result<u64> {
+        Ok(self.get("generation")?.unwrap_or(0))
+    }
+    pub fn head(&self) -> Result<Head> {
+        let h: Head = self
+            .get("head")?
+            .context("missing active index; run health --repair")?;
+        ensure!(
+            h.generation == self.generation()?,
+            "invalid index generation"
+        );
+        Ok(h)
+    }
+    pub fn index(&self, s: &State, replace: bool) -> Result<()> {
+        self.set("generation", &s.generation)?;
+        self.set("head", &Head::from_state(s))?;
+        if replace {
+            self.0.execute("DELETE FROM allowed", [])?;
+            let mut q = self.0.prepare("INSERT INTO allowed VALUES(?,?,?)")?;
+            for n in IpNet::aggregate(&s.policy.allow) {
+                q.execute(params![
+                    n.addr().is_ipv4(),
+                    address(n.network()),
+                    address(n.broadcast())
+                ])?;
+            }
+        }
+        Ok(())
+    }
+    pub fn index_matches(&self, s: &State) -> Result<bool> {
+        if self.head().ok().as_ref() != Some(&Head::from_state(s)) {
+            return Ok(false);
+        }
+        let mut q = self
+            .0
+            .prepare("SELECT lo,hi FROM allowed ORDER BY family DESC,lo")?;
+        let mut rows = q.query([])?;
+        let mut nets = IpNet::aggregate(&s.policy.allow);
+        nets.sort_by_key(|n| n.addr());
+        for n in nets {
+            let Some(row) = rows.next()? else {
+                return Ok(false);
+            };
+            if row.get_ref(0)?.as_blob()? != address(n.network())
+                || row.get_ref(1)?.as_blob()? != address(n.broadcast())
+            {
+                return Ok(false);
+            }
+        }
+        Ok(rows.next()?.is_none())
+    }
+    pub fn whitelisted(&self, ip: IpAddr) -> Result<bool> {
+        Ok(self.0.query_row("SELECT coalesce((SELECT hi>=?2 FROM allowed WHERE family=?1 AND lo<=?2 ORDER BY lo DESC LIMIT 1),0)",params![ip.is_ipv4(),address(ip)],|r|r.get(0))?)
+    }
+    // Lookup cost is bounded by the number of supported prefix lengths, even
+    // when older IPv6 prefixes are still live after a policy change.
+    pub fn auto_scope(&self, ip: IpAddr) -> Result<Option<IpNet>> {
+        let lengths = if ip.is_ipv4() { 32..=32 } else { 64..=128 };
+        let mut q = self
+            .0
+            .prepare_cached("SELECT 1 FROM bans WHERE kind='auto' AND net=? AND until>?")?;
+        let at = now();
+        for n in lengths.rev() {
+            let key = IpNet::new(ip, n)?.trunc();
+            if q.exists(params![key.to_string(), at])? {
+                return Ok(Some(key));
+            }
+        }
+        Ok(None)
+    }
+    pub fn matches(&self, kind: &str, ip: IpAddr) -> Result<bool> {
+        if kind == "auto" {
+            return Ok(self.auto_scope(ip)?.is_some());
+        }
+        self.has_ban(&Ban {
+            kind: kind.into(),
+            network: IpNet::from(ip),
+            until: 0,
+        })
+    }
+    pub fn count_bans(&self) -> Result<i64> {
+        Ok(self
+            .0
+            .query_row("SELECT COUNT(*) FROM bans WHERE until>?", [now()], |r| {
+                r.get(0)
+            })?)
     }
     pub fn has_ban(&self, b: &Ban) -> Result<bool> {
         Ok(self.0.query_row(
@@ -96,7 +243,7 @@ impl Db {
         Ok(v)
     }
     fn archive_active(&self) -> Result<()> {
-        if self.get::<State>("active")?.is_some() {
+        if self.has("active")? {
             self.0.execute(
                 "INSERT INTO snapshots(at,data,sha) SELECT ?,val,sha FROM kv WHERE key='active'",
                 [now()],
@@ -113,34 +260,54 @@ impl Db {
         self.tx(|| {
             self.archive_active()?;
             self.0.execute_batch(
-                "DELETE FROM kv WHERE key IN ('active','policy','dirty','counters','previous','cursor','last-repair');
-                 DELETE FROM bans; DELETE FROM queue;"
+                "DELETE FROM kv WHERE key IN ('active','generation','head','mirror','dirty','receipt','sysctl-intent','counters','previous','cursor','last-repair');
+                 DELETE FROM bans; DELETE FROM allowed; DELETE FROM penalties; DELETE FROM queue;"
             )?;
             Ok(())
         })
     }
-    pub fn save(&self, s: &State) -> Result<()> {
+    // Write the unreferenced recovery slot before moving the SQLite commit pointer.
+    pub fn save(&self, s: &State, archive: bool, replace: bool) -> Result<()> {
+        let raw = serde_json::to_string(s)?;
+        let sha = hash(raw.as_bytes());
+        atomic(&slot(s.generation), raw.as_bytes(), 0o600)?;
         self.tx(|| {
-            self.archive_active()?;
-            self.set("active", s)?;
-            self.save_guard_policy(&s.policy)?;
-            self.del("pending")
-        })?;
-        self.mirror(s)
+            if archive {
+                self.archive_active()?;
+            }
+            self.0.execute(
+                "INSERT OR REPLACE INTO kv VALUES('active',?,?)",
+                params![raw, sha],
+            )?;
+            self.set("mirror", &(s.generation, &sha))?;
+            self.index(s, replace)?;
+            if let Some((_, after)) =
+                self.get::<(host::Baseline, host::Baseline)>("sysctl-intent")?
+            {
+                self.set("sysctl", &after)?;
+            }
+            self.del("sysctl-intent")?;
+            self.del("pending")?;
+            self.set("receipt", &(s.generation, "committed", now()))
+        })
     }
-    pub fn mirror(&self, s: &State) -> Result<()> {
-        let text = serde_json::to_string(s)?;
-        atomic(
-            &format!("{ROOT}/verified.json"),
-            &serde_json::to_vec(&(hash(text.as_bytes()), text))?,
-            0o600,
-        )
+    pub fn republish(&self, s: &State) -> Result<()> {
+        let data = serde_json::to_vec(s)?;
+        atomic(&slot(s.generation), &data, 0o600)?;
+        self.tx(|| {
+            self.set("active", s)?;
+            self.set("mirror", &(s.generation, hash(&data)))?;
+            self.index(s, true)
+        })
+    }
+    pub fn mirror_data(&self) -> Result<Vec<u8>> {
+        let (g, h): (u64, String) = self.get("mirror")?.context("missing mirror pointer")?;
+        let bytes = fs::read(slot(g))?;
+        ensure!(hash(&bytes) == h, "invalid mirror");
+        Ok(bytes)
     }
     pub fn backup(&self) -> Result<State> {
-        let (h, data): (String, String) =
-            serde_json::from_slice(&fs::read(format!("{ROOT}/verified.json"))?)?;
-        ensure!(hash(data.as_bytes()) == h, "invalid backup");
-        let s: State = serde_json::from_str(&data)?;
+        let s: State = serde_json::from_slice(&self.mirror_data()?)?;
         s.valid()?;
         Ok(s)
     }
@@ -227,6 +394,8 @@ impl Db {
             [now() - 86400],
         )?;
         self.0.execute("DELETE FROM bans WHERE until<=?", [now()])?;
+        self.0
+            .execute("DELETE FROM penalties WHERE at<?", [now() - 31 * 86400])?;
         self.0.execute(
             "DELETE FROM events WHERE at<? OR id <= (SELECT max(id)-50000 FROM events)",
             [now() - 31 * 86400],
@@ -255,7 +424,7 @@ fn detached_policy_is_history_only() -> Result<()> {
     state.policy.asns.clear();
     state.policy.drop_feed = false;
     db.set("active", &state)?;
-    db.save_guard_policy(&state.policy)?;
+    db.index(&state, true)?;
     db.save_ban(&Ban {
         network: net("192.0.2.8")?,
         kind: "trust".into(),
@@ -264,7 +433,7 @@ fn detached_policy_is_history_only() -> Result<()> {
     db.detach()?;
     db.detach()?;
     assert!(db.get::<State>("active")?.is_none());
-    assert!(db.get::<Policy>("policy")?.is_none());
+    assert!(db.get::<Head>("head")?.is_none());
     assert!(db.bans()?.is_empty());
     assert_eq!(db.revision(1)?.policy, state.policy);
     assert_eq!(db.history()?.as_array().unwrap().len(), 1);
@@ -293,10 +462,19 @@ fn point_update_projection() -> Result<()> {
         allow: vec![net("192.0.2.9")?],
         ..Policy::default()
     };
-    db.save_guard_policy(&p)?;
-    let projected: Policy = db.get("policy")?.unwrap();
+    let s = State {
+        policy: p.clone(),
+        generation: 1,
+        ..State::default()
+    };
+    db.index(&s, true)?;
+    assert!(db.index_matches(&s)?);
+    let projected = db.head()?.policy;
     assert!(projected.block.is_empty());
-    assert_eq!(projected.allow, p.allow);
+    assert!(projected.allow.is_empty());
+    assert!(db.whitelisted("192.0.2.9".parse()?)?);
+    db.del("head")?;
+    assert!(!db.index_matches(&s)?);
     let mut b = Ban {
         network: net("2001:db8::9")?,
         kind: "manual".into(),
@@ -307,5 +485,13 @@ fn point_update_projection() -> Result<()> {
     b.until = 0;
     db.save_ban(&b)?;
     assert!(!db.has_ban(&b)?);
+    let scope = net("2001:db8::/64")?;
+    db.save_ban(&Ban {
+        kind: "auto".into(),
+        network: scope,
+        until: now() + 60,
+    })?;
+    assert_eq!(db.auto_scope("2001:db8::9".parse()?)?, Some(scope));
+    assert_eq!(db.auto_scope("2001:db8:1::9".parse()?)?, None);
     Ok(())
 }

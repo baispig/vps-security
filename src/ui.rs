@@ -125,7 +125,7 @@ pub fn menu(db: &Db, lang: &str) -> Result<()> {
             "8" => "events".into(),
             "9" => "history".into(),
             "10" => "telegram status".into(),
-            "11" => "confirm".into(),
+            "11" => format!("confirm {}", ask("confirmation_code")?),
             "12" => "cancel".into(),
             "13" => {
                 println!(
@@ -153,19 +153,33 @@ pub fn menu(db: &Db, lang: &str) -> Result<()> {
                     _ => format!("revert {}", ask("revision")?),
                 };
                 ensure!(op.split_whitespace().count() == 2, "one argument required");
-                if !Command::new(std::env::current_exe()?)
+                let preview = Command::new(std::env::current_exe()?)
+                    .arg("--json")
                     .args(op.split_whitespace())
-                    .status()?
-                    .success()
-                    || ask(if en {
-                        "Type YES to stage"
-                    } else {
-                        "输入 YES 暂时应用"
-                    })? != "YES"
+                    .output()?;
+                if !preview.status.success() {
+                    eprintln!("{}", String::from_utf8_lossy(&preview.stderr));
+                    ask("Return")?;
+                    continue;
+                }
+                let doc: Value = serde_json::from_slice(&preview.stdout)?;
+                display(&doc, lang);
+                if ask(if en {
+                    "Type YES to stage"
+                } else {
+                    "输入 YES 暂时应用"
+                })? != "YES"
                 {
                     continue;
                 }
-                format!("{op} --commit")
+                if choice == "21" {
+                    format!(
+                        "{op} --commit --digest {}",
+                        doc["policy_digest"].as_str().context("no digest")?
+                    )
+                } else {
+                    format!("{op} --commit")
+                }
             }
             _ => continue,
         };

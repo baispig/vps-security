@@ -95,6 +95,30 @@ fn public(n: IpNet, ver: u8) -> Result<bool> {
         n.prefix_len() >= if ver == 4 { 8 } else { 12 },
         "overbroad network"
     );
+    // A broad prefix may start outside a private or documentation range
+    // and nevertheless include it.
+    static SPECIAL: std::sync::LazyLock<Vec<IpNet>> = std::sync::LazyLock::new(|| {
+        [
+            "10.0.0.0/8",
+            "172.16.0.0/12",
+            "192.168.0.0/16",
+            "100.64.0.0/10",
+            "169.254.0.0/16",
+            "192.0.2.0/24",
+            "198.51.100.0/24",
+            "203.0.113.0/24",
+            "198.18.0.0/15",
+            "2001:db8::/32",
+        ]
+        .map(|s| s.parse().unwrap())
+        .to_vec()
+    });
+    if SPECIAL
+        .iter()
+        .any(|reserved| reserved.contains(&n.addr()) || n.contains(&reserved.addr()))
+    {
+        return Ok(false);
+    }
     Ok(match n.addr() {
         IpAddr::V4(a) => {
             !a.is_private()
@@ -215,75 +239,153 @@ pub fn max_age(name: &str) -> i64 {
 }
 fn altered(old: &Feed, new: &Feed) -> bool {
     for v4 in [true, false] {
-        let metrics = |f: &Feed| {
-            let nets = IpNet::aggregate(&f.nets);
-            let mut count = 0.;
-            let mut size = 0.;
-            for n in nets.iter().filter(|n| n.addr().is_ipv4() == v4) {
-                count += 1.;
-                size += 2f64.powi((if v4 { 32 } else { 128 }) - n.prefix_len() as i32)
+        let a = firewall::ranges(&old.nets, v4);
+        let b = firewall::ranges(&new.nets, v4);
+        if a.is_empty() && b.is_empty() {
+            continue;
+        }
+        if a.len().saturating_mul(2) < b.len() || b.len().saturating_mul(2) < a.len() {
+            return true;
+        }
+        let total = |v: &[(u128, u128)]| v.iter().map(|(l, h)| (*h - *l) as f64 + 1.).sum::<f64>();
+        let mut common = 0f64;
+        let (mut i, mut j) = (0, 0);
+        while i < a.len() && j < b.len() {
+            let lo = a[i].0.max(b[j].0);
+            let hi = a[i].1.min(b[j].1);
+            if hi >= lo {
+                common += (hi - lo) as f64 + 1.
             }
-            [count, size]
-        };
-        if metrics(old)
-            .into_iter()
-            .zip(metrics(new))
-            .any(|(a, b)| a > 0. && (b * 2. < a || b > 2. * a))
-        {
+            if a[i].1 <= b[j].1 { i += 1 } else { j += 1 }
+        }
+        if common < 0.5 * total(&a).max(total(&b)) {
             return true;
         }
     }
     false
 }
-pub fn build(db: &Db, policy: Policy, previous: Option<&State>, accept: bool) -> Result<State> {
+pub fn validate(name: &str, f: &Feed, prior: Option<&Feed>) -> Result<()> {
+    ensure!(
+        !f.nets.is_empty() && f.nets.len() <= 200000,
+        "source budget"
+    );
+    ensure!(
+        (-3600..=max_age(name)).contains(&now().saturating_sub(f.published))
+            && (-60..=172800).contains(&now().saturating_sub(f.fetched)),
+        "expired source"
+    );
+    if let Some(old) = prior {
+        ensure!(f.published >= old.published, "older publication")
+    }
+    for n in &f.nets {
+        let ver = match name {
+            "DROP4" | "DShield" => 4,
+            "DROP6" => 6,
+            _ if n.addr().is_ipv4() => 4,
+            _ => 6,
+        };
+        ensure!(public(*n, ver)?, "invalid stored network");
+    }
+    Ok(())
+}
+pub fn inspect(db: &Db, source: &str) -> Result<Value> {
+    use std::collections::BTreeSet;
+    let s = db.state()?;
+    let current = s.feeds.get(source).context("no active source")?;
+    let f = db
+        .get::<Feed>(&format!("feed-{source}"))?
+        .context("no cached candidate")?;
+    validate(source, &f, Some(current))?;
+    let a = current.nets.iter().collect::<BTreeSet<_>>();
+    let b = f.nets.iter().collect::<BTreeSet<_>>();
+    Ok(
+        json!({"source":source,"generation":s.generation,"published":f.published,"sha256":hash(&serde_json::to_vec(&f)?),
+       "approval_required":altered(current,&f),"added":b.difference(&a).collect::<Vec<_>>(),"removed":a.difference(&b).collect::<Vec<_>>() }),
+    )
+}
+pub fn build(
+    db: &Db,
+    policy: Policy,
+    previous: Option<&State>,
+    approve: Option<&str>,
+) -> Result<State> {
     policy.validate()?;
     let mut feeds = BTreeMap::new();
     let mut stale = vec![];
+    let mut count = 0usize;
+    let mut needs = vec![];
     for label in policy.sources() {
         let prior = previous.and_then(|s| s.feeds.get(&label));
-        let get = || -> Result<Feed> {
-            let cached = db.get::<Feed>(&format!("feed-{label}"))?;
-            if let Some(last) = cached
-                .as_ref()
-                .or(prior)
-                .filter(|l| (0..3600).contains(&(now() - l.fetched)))
+        let key = format!("feed-{label}");
+        let candidate = (|| -> Result<Feed> {
+            let cached = db.get::<Feed>(&key)?;
+            if let Some(x) = cached.as_ref().or(prior)
+                && (0..3600).contains(&now().saturating_sub(x.fetched))
+                && validate(&label, x, prior).is_ok()
             {
-                return Ok(last.clone());
+                return Ok(x.clone());
             }
             if label.starts_with("DROP") {
                 db.tx(|| {
                     let key = format!("attempt-{label}");
                     let then = db.get::<i64>(&key)?.unwrap_or(0);
-                    ensure!(now() - then >= 3600, "wait one hour between DROP requests");
+                    ensure!(
+                        now().saturating_sub(then) >= 3600,
+                        "wait one hour between DROP requests"
+                    );
                     db.set(&key, &now())
                 })?;
             }
-            let new = parse(&label, &http(&label, None)?)?;
-            if let Some(old) = prior {
-                ensure!(new.published >= old.published, "source went backwards");
-                ensure!(
-                    accept || !altered(old, &new),
-                    "unusual coverage/count change; review before refresh --accept-change"
-                );
+            let f = parse(&label, &http(&label, None)?)?;
+            validate(&label, &f, prior)?;
+            db.set(&key, &f)?;
+            Ok(f)
+        })();
+        let f = match candidate {
+            Ok(f) => {
+                if let Some(old) = prior
+                    && altered(old, &f)
+                {
+                    needs.push((
+                        label.clone(),
+                        old.nets.len(),
+                        f.nets.len(),
+                        hash(&serde_json::to_vec(&f)?),
+                    ));
+                }
+                f
             }
-            db.set(&format!("feed-{label}"), &new)?;
-            Ok(new)
-        };
-        let f = match get() {
-            Ok(f) => f,
             Err(e) => {
                 eprintln!("{label}: {e}");
                 let f = prior.with_context(|| format!("no verified snapshot for {label}"))?;
+                validate(&label, f, None)?;
                 stale.push(label.clone());
                 f.clone()
             }
         };
+        count += f.nets.len();
+        ensure!(count <= 300000, "combined feed budget exceeded");
         feeds.insert(label, f);
     }
     ensure!(
         feeds.is_empty() || stale.len() < feeds.len(),
-        "all feeds failed, retaining current rules"
+        "all feeds failed; retaining current rules"
     );
+    if !needs.is_empty() {
+        let digest = hash(&serde_json::to_vec(&(
+            previous.map(|s| s.generation),
+            &needs,
+        ))?);
+        ensure!(
+            approve == Some(digest.as_str()),
+            "coverage change {needs:?}; inspect candidate, refresh --approve {digest}"
+        );
+    } else {
+        ensure!(
+            approve.is_none(),
+            "candidate expired or no longer requires approval"
+        );
+    }
     Ok(State {
         policy,
         feeds,
@@ -299,6 +401,45 @@ fn reject_bad_sources() {
     assert!(public(net("1.0.0.0/8").unwrap(), 6).is_err());
 }
 #[test]
+fn cache_requires_approval() -> Result<()> {
+    let db = Db::prepare(rusqlite::Connection::open_in_memory()?)?;
+    let policy = Policy {
+        asns: vec![1],
+        drop_feed: false,
+        ..Policy::default()
+    };
+    let f = Feed {
+        published: now(),
+        fetched: now(),
+        nets: vec![net("1.1.1.0/24")?],
+        credit: String::new(),
+    };
+    db.set("feed-AS1", &f)?;
+    let prior = build(&db, policy.clone(), None, None)?;
+    let other = Feed {
+        nets: vec![net("1.1.2.0/24")?],
+        ..f
+    };
+    db.set("feed-AS1", &other)?;
+    let err = build(&db, policy.clone(), Some(&prior), None)
+        .err()
+        .context("approval missing")?
+        .to_string();
+    let digest = err.split_whitespace().last().context("no digest")?;
+    assert_eq!(digest.len(), 64);
+    assert!(build(&db, policy.clone(), Some(&prior), Some(digest)).is_ok());
+    db.set(
+        "feed-AS1",
+        &Feed {
+            nets: vec![net("1.1.3.0/24")?],
+            ..other
+        },
+    )?;
+    assert!(build(&db, policy, Some(&prior), Some(digest)).is_err());
+    assert!(!public(net("172.0.0.0/8")?, 4)?);
+    Ok(())
+}
+#[test]
 fn drift() {
     let f = |n: &str| Feed {
         nets: vec![net(n).unwrap()],
@@ -307,7 +448,14 @@ fn drift() {
         credit: String::new(),
     };
     assert!(altered(&f("1.1.1.0/24"), &f("1.0.0.0/8")));
-    assert!(!altered(&f("1.1.1.0/24"), &f("1.1.2.0/24")));
+    assert!(altered(&f("1.1.1.0/24"), &f("1.1.2.0/24")));
+    assert!(!altered(&f("1.1.1.0/24"), &f("1.1.1.0/24")));
+    let mut old = f("1.1.1.0/24");
+    old.published = now();
+    old.fetched = now();
+    let mut cached = old.clone();
+    cached.published -= 600;
+    assert!(validate("AS1", &cached, Some(&old)).is_err());
 }
 
 #[test]

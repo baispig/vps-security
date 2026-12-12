@@ -3,7 +3,7 @@ use std::{
     io::Write,
     process::{Command, Stdio},
 };
-pub const TABLE: &str = "vps_guard";
+pub const TABLE: &str = "vps_guard3";
 fn read(args: &[&str]) -> Result<Value> {
     let out = Command::new("nft").args(["-j", "-n"]).args(args).output()?;
     ensure!(
@@ -39,12 +39,7 @@ fn commit(data: &str) -> Result<()> {
     submit(data, false)
 }
 pub fn exists() -> Result<bool> {
-    let v = read(&["list", "tables"])?;
-    Ok(v["nftables"]
-        .as_array()
-        .context("missing nftables JSON")?
-        .iter()
-        .any(|i| i["table"]["family"] == "inet" && i["table"]["name"] == TABLE))
+    Ok(netlink::table()?.is_some())
 }
 fn own() -> Result<()> {
     let v = read(&["list", "chain", "inet", TABLE, "managed_by_vps_security"])?;
@@ -59,44 +54,14 @@ fn own() -> Result<()> {
 pub fn remove() -> Result<()> {
     if exists()? {
         own()?;
-        commit("delete table inet vps_guard\n")?
+        commit("delete table inet vps_guard3\n")?
     }
     Ok(())
 }
-fn cleanup(v: &mut Value) {
-    match v {
-        Value::Object(m) => {
-            m.remove("handle");
-            m.remove("packets");
-            m.remove("bytes");
-            if let Some(set) = m.get_mut("set").and_then(|x| x.as_object_mut()) {
-                let name = set.get("name").and_then(|x| x.as_str()).unwrap_or("");
-                if ["manual", "auto", "trust", "rate"]
-                    .iter()
-                    .any(|x| name.starts_with(x))
-                {
-                    set.remove("elem");
-                }
-            }
-            for x in m.values_mut() {
-                cleanup(x)
-            }
-        }
-        Value::Array(a) => {
-            a.retain(|x| x.get("metainfo").is_none());
-            for x in a {
-                cleanup(x)
-            }
-        }
-        _ => {}
-    }
-}
 pub fn fingerprint() -> Result<String> {
-    let mut v = read(&["list", "table", "inet", TABLE])?;
-    cleanup(&mut v);
-    Ok(hash(&serde_json::to_vec(&v)?))
+    netlink::structure()
 }
-pub fn status(s: &State) -> Result<&'static str> {
+pub fn structure(s: &db::Head) -> Result<&'static str> {
     if !exists()? {
         return Ok("missing");
     }
@@ -113,36 +78,24 @@ pub fn status(s: &State) -> Result<&'static str> {
     })
 }
 pub fn counters() -> Result<(i64, i64)> {
-    let v = read(&["list", "counters", "inet"])?;
-    let mut pair = (0, 0);
-    for x in v["nftables"].as_array().context("no counters")? {
-        if x["counter"]["table"] != TABLE {
-            continue;
-        }
-        let n = x["counter"]["packets"].as_i64().unwrap_or(0);
-        match x["counter"]["name"].as_str() {
-            Some("dropped") => pair.0 = n,
-            Some("observed") => pair.1 = n,
-            _ => {}
-        }
-    }
-    Ok(pair)
+    netlink::counters()
 }
-fn static_sets(s: &State, replace: bool) -> String {
+fn static_sets(s: &State) -> String {
     let mut rules = String::new();
-    for (name, nets) in [
-        ("block", s.blocked()),
-        ("allow", IpNet::aggregate(&s.policy.allow)),
-    ] {
+    for name in ["block", "blockip", "allow", "allowip"] {
+        let nets = members(s, name);
         for ver in [4, 6] {
             let set = format!("{name}{ver}");
-            if replace {
-                rules += &format!("flush set inet {TABLE} {set}\n");
-            }
             let items: Vec<_> = nets
                 .iter()
                 .filter(|n| n.addr().is_ipv4() == (ver == 4))
-                .map(ToString::to_string)
+                .map(|n| {
+                    if name.ends_with("ip") {
+                        n.addr().to_string()
+                    } else {
+                        n.to_string()
+                    }
+                })
                 .collect();
             for part in items.chunks(2048) {
                 rules += &format!("add element inet {TABLE} {set} {{ {} }}\n", part.join(", "));
@@ -195,10 +148,13 @@ pub fn render(s: &State, bans: &[Ban], replace: bool) -> Result<String> {
     s.valid()?;
     let mut t = String::new();
     if replace {
-        t += "delete table inet vps_guard\n";
+        t += "delete table inet vps_guard3\n";
     }
-    t += "create table inet vps_guard\ntable inet vps_guard {\nchain managed_by_vps_security { }\ncounter dropped { }\ncounter observed { }\n";
+    t += "create table inet vps_guard3\ntable inet vps_guard3 {\nchain managed_by_vps_security { }\ncounter dropped { }\ncounter observed { }\n";
     for v in [4, 6] {
+        for name in ["blockip", "allowip"] {
+            t += &format!("set {name}{v} {{ type ipv{v}_addr; }}\n");
+        }
         for (name, flags) in [
             ("block", "interval"),
             ("allow", "interval"),
@@ -216,8 +172,8 @@ pub fn render(s: &State, bans: &[Ban], replace: bool) -> Result<String> {
     } else {
         "counter name dropped drop"
     };
-    t += "chain sources {\nct state established,related return\nip saddr @allow4 return\nip6 saddr @allow6 return\n";
-    for set in ["block", "manual"] {
+    t += "chain sources {\nct state established,related return\nip saddr @allow4 return\nip6 saddr @allow6 return\nip saddr @allowip4 return\nip6 saddr @allowip6 return\n";
+    for set in ["block", "blockip", "manual"] {
         t += &format!("ip saddr @{set}4 {hit}\nip6 saddr @{set}6 {hit}\n");
     }
     t += "}\nchain input_guard {\ntype filter hook input priority -5; policy accept;\niifname \"lo\" return\nct state established,related return\nct direction reply return\nip6 hoplimit 255 icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert } return\n";
@@ -226,7 +182,7 @@ pub fn render(s: &State, bans: &[Ban], replace: bool) -> Result<String> {
         let proto = if ip.is_ipv4() { "ip" } else { "ip6" };
         t += &format!("{proto} saddr {ip} tcp dport {port} return\n")
     }
-    t += "ip saddr @allow4 return\nip6 saddr @allow6 return\njump sources\n";
+    t += "ip saddr @allow4 return\nip6 saddr @allow6 return\nip saddr @allowip4 return\nip6 saddr @allowip6 return\njump sources\n";
     if p.guard {
         t += &format!("tcp dport {port} ip saddr != @trust4 ip saddr @auto4 {hit}\n");
         for name in ["auto6", "auto6net"] {
@@ -253,22 +209,18 @@ pub fn render(s: &State, bans: &[Ban], replace: bool) -> Result<String> {
         );
     }
     t += "}\n";
-    t += &static_sets(s, false);
+    t += &static_sets(s);
     for b in bans.iter().filter(|b| b.until > now()) {
         t += &insert(b)?;
     }
     Ok(t)
 }
-pub fn apply(s: &mut State, bans: &[Ban], update_only: bool) -> Result<()> {
+pub fn apply(s: &mut State, bans: &[Ban]) -> Result<()> {
     let active = exists()?;
     if active {
         own()?;
     }
-    let data = if active && update_only {
-        static_sets(s, true)
-    } else {
-        render(s, bans, active)?
-    };
+    let data = render(s, bans, active)?;
     commit(&data)?;
     s.kernel = fingerprint()?;
     Ok(())
@@ -296,6 +248,7 @@ fn valid_scope() -> Result<()> {
     assert!(!x.contains("flush ruleset"));
     s.policy.mode = "docker".into();
     s.policy.ports = vec![443];
+    s.policy.profile = "custom".into();
     s.policy.guard = true;
     s.policy.observe = true;
     let x = render(&s, &[], false)?;
@@ -305,44 +258,271 @@ fn valid_scope() -> Result<()> {
     Ok(())
 }
 
-pub fn timed_matches(bans: &[Ban]) -> Result<bool> {
-    let v = read(&["list", "table", "inet", TABLE])?;
-    let mut active = std::collections::BTreeSet::new();
-    for x in v["nftables"].as_array().context("invalid nftables JSON")? {
-        let Some(name) = x["set"]["name"].as_str() else {
-            continue;
-        };
-        if ![
-            "manual4", "manual6", "auto4", "auto6", "trust4", "trust6", "auto6net",
-        ]
-        .contains(&name)
-        {
-            continue;
+pub fn status(s: &State) -> Result<&'static str> {
+    let st = structure(&db::Head::from_state(s))?;
+    if matches!(st, "enforce" | "observe") && !static_matches(s)? {
+        return Ok("static drift");
+    }
+    Ok(st)
+}
+pub fn scalar(ip: IpAddr) -> u128 {
+    match ip {
+        IpAddr::V4(v) => u32::from(v) as u128,
+        IpAddr::V6(v) => u128::from(v),
+    }
+}
+pub fn ranges(nets: &[IpNet], v4: bool) -> Vec<(u128, u128)> {
+    let mut pairs: Vec<_> = nets
+        .iter()
+        .filter(|n| n.addr().is_ipv4() == v4)
+        .map(|n| (scalar(n.network()), scalar(n.broadcast())))
+        .collect();
+    pairs.sort_unstable();
+    let mut kept = 0;
+    for i in 0..pairs.len() {
+        let (lo, hi) = pairs[i];
+        if kept != 0 && pairs[kept - 1].1.saturating_add(1) >= lo {
+            pairs[kept - 1].1 = pairs[kept - 1].1.max(hi);
+        } else {
+            pairs[kept] = (lo, hi);
+            kept += 1
         }
-        if let Some(items) = x["set"]["elem"].as_array() {
-            for item in items {
-                let data = item["elem"].get("val").unwrap_or(item);
-                let ip = if let Some(value) = data.as_str() {
-                    net(value)?
-                } else if let Some(prefix) = data.get("prefix") {
-                    net(&format!(
-                        "{}/{}",
-                        prefix["addr"].as_str().context("prefix")?,
-                        prefix["len"]
-                    ))?
-                } else {
+    }
+    pairs.truncate(kept);
+    pairs
+}
+// Kernel interval sets encode half-open ranges and an optional initial end marker.
+fn intervals(set: &str, v4: bool, mut emit: impl FnMut(u128, u128, Option<u64>)) -> Result<()> {
+    let mut start = None;
+    let mut elements = netlink::dump(set, |v: &mut Vec<_>, e| v.push(e))?;
+    elements.sort_unstable_by_key(|e| (e.addr, !e.end));
+    for e in elements {
+        if e.end {
+            if let Some((lo, ttl)) = start.take() {
+                ensure!(lo < e.addr, "inverted interval");
+                emit(lo, e.addr - 1, ttl)
+            } else {
+                ensure!(e.addr == 0, "unpaired end in {set}")
+            }
+        } else {
+            ensure!(start.is_none(), "unpaired start in {set}");
+            start = Some((e.addr, e.remaining));
+        }
+    }
+    if let Some((lo, ttl)) = start {
+        emit(lo, if v4 { u32::MAX as u128 } else { u128::MAX }, ttl)
+    }
+    Ok(())
+}
+fn members(s: &State, name: &str) -> Vec<IpNet> {
+    let exact = name.ends_with("ip");
+    let entries = if name.starts_with("allow") {
+        &s.policy.allow
+    } else {
+        &s.policy.block
+    };
+    let mut out = entries
+        .iter()
+        .filter(|n| exact == (n.network() == n.broadcast()))
+        .copied()
+        .collect::<Vec<_>>();
+    if name == "block" {
+        for f in s.feeds.values() {
+            out.extend(&f.nets)
+        }
+    }
+    if exact { out } else { IpNet::aggregate(&out) }
+}
+fn static_matches(s: &State) -> Result<bool> {
+    for name in ["block", "allow", "blockip", "allowip"] {
+        let nets = members(s, name);
+        for v in [4, 6] {
+            if name.ends_with("ip") {
+                let mut expected = nets
+                    .iter()
+                    .filter(|n| n.addr().is_ipv4() == (v == 4))
+                    .map(|n| scalar(n.network()))
+                    .collect::<Vec<_>>();
+                let mut actual =
+                    netlink::dump(&format!("{name}{v}"), |v: &mut Vec<_>, e| v.push(e.addr))?;
+                expected.sort_unstable();
+                actual.sort_unstable();
+                if expected != actual {
                     return Ok(false);
-                };
-                active.insert((name.to_owned(), ip));
+                }
+                continue;
+            }
+            let expect = ranges(&nets, v == 4);
+            let mut at = 0;
+            let mut valid = true;
+            // nft may keep adjacent segments independent. Compare the union.
+            let mut current: Option<(u128, u128)> = None;
+            let mut check = |p| {
+                valid &= expect.get(at) == Some(&p);
+                at += 1;
+            };
+            intervals(&format!("{name}{v}"), v == 4, |lo, hi, _| {
+                if let Some((a, b)) = current {
+                    if b.checked_add(1) == Some(lo) {
+                        current = Some((a, hi));
+                        return;
+                    }
+                    check((a, b));
+                }
+                current = Some((lo, hi))
+            })?;
+            if let Some(p) = current {
+                check(p)
+            }
+            if !valid || at != expect.len() {
+                return Ok(false);
             }
         }
     }
-    let mut expected = std::collections::BTreeSet::new();
+    Ok(true)
+}
+pub fn timed_matches(bans: &[Ban]) -> Result<bool> {
+    let mut expect = std::collections::BTreeMap::new();
     for b in bans {
-        let k = (dynamic_set(b)?, b.network);
-        if b.until > now() + 2 || active.contains(&k) {
-            expected.insert(k);
+        expect.insert(
+            (
+                dynamic_set(b)?,
+                scalar(b.network.network()),
+                scalar(b.network.broadcast()),
+            ),
+            b.until,
+        );
+    }
+    for set in [
+        "manual4", "manual6", "auto4", "auto6", "trust4", "trust6", "auto6net",
+    ] {
+        let mut valid = true;
+        let mut check = |lo, hi, ttl: Option<u64>| {
+            let until = expect.remove(&(set.to_string(), lo, hi));
+            valid &=
+                matches!((until,ttl),(Some(t),Some(ms)) if (t-now()).abs_diff((ms/1000) as i64)<=2);
+        };
+        if set == "auto6net" {
+            intervals(set, false, &mut check)?;
+        } else {
+            for e in netlink::dump(set, |v: &mut Vec<_>, e| v.push(e))? {
+                check(e.addr, e.addr, e.remaining);
+            }
+        }
+        if !valid {
+            return Ok(false);
         }
     }
-    Ok(active == expected)
+    Ok(expect.values().all(|t| *t <= now() + 2))
+}
+
+// A point edit never replaces a full set. Both lists are canonical and sorted.
+pub fn point(old: &State, new: &State) -> Option<(&'static str, IpAddr, bool)> {
+    if old.feeds != new.feeds {
+        return None;
+    }
+    let mut other = old.policy.clone();
+    other.allow.clone_from(&new.policy.allow);
+    other.block.clone_from(&new.policy.block);
+    if other != new.policy {
+        return None;
+    }
+    let (name, a, b) = if old.policy.block == new.policy.block {
+        ("allow", &old.policy.allow, &new.policy.allow)
+    } else if old.policy.allow == new.policy.allow {
+        ("block", &old.policy.block, &new.policy.block)
+    } else {
+        return None;
+    };
+    if a.len().abs_diff(b.len()) != 1 {
+        return None;
+    }
+    let (small, big) = if a.len() < b.len() { (a, b) } else { (b, a) };
+    let i = small
+        .iter()
+        .zip(big)
+        .position(|(x, y)| x != y)
+        .unwrap_or(small.len());
+    let item = big[i];
+    if small[i..] != big[i + 1..] || item.network() != item.broadcast() {
+        return None;
+    }
+    Some((name, item.addr(), a.len() < b.len()))
+}
+pub fn patch(old: &State, next: &mut State) -> Result<()> {
+    let mut ops = String::new();
+    for name in ["block", "blockip", "allow", "allowip"] {
+        if (name.starts_with("allow") && old.policy.allow == next.policy.allow)
+            || (name.starts_with("block")
+                && old.policy.block == next.policy.block
+                && old.feeds.len() == next.feeds.len()
+                && old
+                    .feeds
+                    .iter()
+                    .all(|(k, f)| next.feeds.get(k).is_some_and(|n| n.nets == f.nets)))
+        {
+            continue;
+        }
+        let sub = |state: &State| {
+            let mut v = members(state, name);
+            v.sort_unstable();
+            v
+        };
+        let a = sub(old);
+        let b = sub(next);
+        for v4 in [true, false] {
+            let set = format!("{name}{}", if v4 { 4 } else { 6 });
+            let dif = |a: &[IpNet], b: &[IpNet]| {
+                a.iter()
+                    .filter(|n| n.addr().is_ipv4() == v4 && b.binary_search(n).is_err())
+                    .copied()
+                    .collect::<Vec<_>>()
+            };
+            let del = dif(&a, &b);
+            let add = dif(&b, &a);
+            if del.len() + add.len() > 256 {
+                ops += &format!("flush set inet {TABLE} {set}\n");
+                for chunk in b
+                    .iter()
+                    .filter(|n| n.addr().is_ipv4() == v4)
+                    .map(|n| key_text(n, name))
+                    .collect::<Vec<_>>()
+                    .chunks(1024)
+                {
+                    ops += &format!(
+                        "add element inet {TABLE} {set} {{ {} }}\n",
+                        chunk.join(", ")
+                    );
+                }
+                continue;
+            }
+            let mut append = |verb: &str, nets: &[IpNet]| {
+                for part in nets.chunks(1024) {
+                    ops += &format!(
+                        "{verb} element inet {TABLE} {set} {{ {} }}\n",
+                        part.iter()
+                            .map(|n| key_text(n, name))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    );
+                }
+            };
+            append("delete", &del);
+            append("add", &add);
+        }
+    }
+    if !ops.is_empty() {
+        own()?;
+        commit(&ops)?;
+    }
+    next.kernel = old.kernel.clone();
+    Ok(())
+}
+
+fn key_text(n: &IpNet, name: &str) -> String {
+    if name.ends_with("ip") {
+        n.addr().to_string()
+    } else {
+        n.to_string()
+    }
 }

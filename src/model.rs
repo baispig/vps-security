@@ -124,6 +124,14 @@ impl Policy {
             ),
             "invalid profile"
         );
+        if self.profile != "custom" {
+            let mut declared = Policy::default();
+            declared.preset(&self.profile)?;
+            ensure!(
+                self.switches() == declared.switches(),
+                "inconsistent preset"
+            );
+        }
         ensure!(
             (64..=128).contains(&self.ipv6_prefix),
             "IPv6 scope must be /64 to /128"
@@ -141,7 +149,7 @@ impl Policy {
             "too many manual entries"
         );
         for n in self.allow.iter().chain(&self.block) {
-            net(&n.to_string())?;
+            ensure!(n.prefix_len() > 0 && n.trunc() == *n, "non-canonical CIDR");
         }
         ensure!(
             self.asns.len() <= 32 && !self.asns.iter().any(|a| *a == 0 || *a == u32::MAX),
@@ -153,6 +161,22 @@ impl Policy {
         );
         Ok(())
     }
+    pub fn normalize(&mut self) {
+        self.allow.sort_unstable();
+        self.allow.dedup();
+        self.block.sort_unstable();
+        self.block.dedup();
+        self.ports.sort_unstable();
+        self.ports.dedup();
+        self.asns.sort_unstable();
+        self.asns.dedup();
+    }
+    pub fn digest(&self, generation: u64) -> Result<String> {
+        Ok(hash(&serde_json::to_vec(&(generation, self))?))
+    }
+    pub fn switches(&self) -> [bool; 5] {
+        [self.rate, self.guard, self.harden, self.heal, self.observe]
+    }
     pub fn preset(&mut self, level: &str) -> Result<()> {
         ensure!(
             matches!(level, "light" | "standard" | "strict"),
@@ -162,7 +186,7 @@ impl Policy {
         self.rate = level != "light";
         self.guard = level == "strict";
         self.harden = self.guard;
-        self.heal = true;
+        self.heal = level != "light";
         self.observe = false;
         Ok(())
     }
@@ -187,7 +211,7 @@ impl Policy {
         names
     }
 }
-#[derive(Clone, Serialize, Deserialize, Debug)]
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
 pub struct Feed {
     pub fetched: i64,
     pub published: i64,
@@ -203,13 +227,6 @@ pub struct State {
     pub kernel: String,
 }
 impl State {
-    pub fn blocked(&self) -> Vec<IpNet> {
-        let mut all = self.policy.block.clone();
-        for f in self.feeds.values() {
-            all.extend(&f.nets)
-        }
-        IpNet::aggregate(&all)
-    }
     pub fn valid(&self) -> Result<()> {
         self.policy.validate()?;
         ensure!(

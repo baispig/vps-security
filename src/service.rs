@@ -2,10 +2,10 @@ use crate::*;
 const BIN: &str = "/usr/local/sbin/vps-security";
 const OLD: &str = "/usr/local/sbin/.vps-security.previous";
 const UNIT: &str = "/etc/systemd/system";
-const MARK: &str = "# VPS Security managed unit\n";
+const MARK: &str = "# VPS Security 3 managed unit\n";
 const ENABLED: [&str; 5] = [
     "boot.service",
-    "recovery.timer",
+    "recovery.path",
     "monitor.timer",
     "refresh.timer",
     "journal.service",
@@ -21,14 +21,28 @@ fn units() -> Vec<(String, String)> {
     ] {
         let kind = if name == "journal" {
             "simple\nRestart=always\nRestartSec=5s\nMemoryMax=96M"
+        } else if name == "recovery" {
+            "oneshot\nTimeoutStartSec=infinity\nRestart=on-failure\nRestartSec=5s"
         } else {
             "oneshot\nTimeoutStartSec=20min"
         };
         let boot = name == "boot";
         let after = if boot {
-            "nftables.service ufw.service firewalld.service local-fs.target"
+            "local-fs.target systemd-sysctl.service soft-reboot-cleanup.service nftables.service ufw.service firewalld.service"
         } else {
             "vps-security-boot.service network.target"
+        };
+        let ordering = if boot {
+            "DefaultDependencies=no\nWants=network-pre.target\nBefore=network-pre.target shutdown.target\nConflicts=shutdown.target\n"
+        } else if name == "recovery" {
+            "StartLimitIntervalSec=0\nConditionPathExists=/var/lib/vps-security-v3/recover\n"
+        } else {
+            ""
+        };
+        let writable = if matches!(name, "recovery" | "boot") {
+            " /etc/sysctl.d"
+        } else {
+            ""
         };
         let install = if boot || name == "journal" {
             "[Install]\nWantedBy=multi-user.target\n"
@@ -51,24 +65,22 @@ fn units() -> Vec<(String, String)> {
             "yes"
         };
         let runtime = if name == "monitor" {
-            "RuntimeDirectory=vps-security\nRuntimeDirectoryMode=0755\nRuntimeDirectoryPreserve=yes\n"
+            "RuntimeDirectory=vps-security-v3\nRuntimeDirectoryMode=0755\nRuntimeDirectoryPreserve=yes\n"
         } else {
             ""
         };
         let cmdline = format!("{BIN} {cmd}");
         let service = format!(
-            "{MARK}[Unit]\nDescription=VPS Security {name}\nAfter={after}\nConditionPathExists={BIN}\n[Service]\nType={kind}\nExecStart={cmdline}\nNoNewPrivileges=yes\nPrivateTmp=yes\nProtectHome={protect}\nProtectSystem=strict\nReadWritePaths={ROOT}\nRestrictAddressFamilies=AF_UNIX AF_NETLINK{network}\nCapabilityBoundingSet={caps}\nUMask=0077\n{runtime}{install}"
+            "{MARK}[Unit]\nDescription=VPS Security {name}\n{ordering}After={after}\nOnFailure=vps-security-failure.service\nConditionPathExists={BIN}\n[Service]\nType={kind}\nExecStart={cmdline}\nNoNewPrivileges=yes\nPrivateTmp=yes\nProtectHome={protect}\nProtectSystem=strict\nReadWritePaths={ROOT}{writable}\nProtectClock=yes\nProtectKernelModules=yes\nProtectKernelLogs=yes\nProtectControlGroups=yes\nRestrictSUIDSGID=yes\nRestrictRealtime=yes\nLockPersonality=yes\nRestrictAddressFamilies=AF_UNIX AF_NETLINK{network}\nCapabilityBoundingSet={caps}\nUMask=0077\n{runtime}{install}"
         );
         files.push((format!("{name}.service"), service));
     }
+    files.push(("failure.service".into(),format!("{MARK}[Unit]\nDescription=VPS Security independent failure log\n[Service]\nType=oneshot\nDynamicUser=yes\nNoNewPrivileges=yes\nProtectSystem=strict\nExecStart=/usr/bin/echo VPS Security unit failed. Inspect the system log and recovery status.\n")));
+    files.push(("recovery.path".into(),format!("{MARK}[Unit]\nDescription=Watch for staged VPS Security changes\n[Path]\nPathExists={ROOT}/recover\n[Install]\nWantedBy=multi-user.target\n")));
     for (name, spec) in [
         (
             "monitor",
             "OnBootSec=1min\nOnUnitActiveSec=1min\nAccuracySec=3s",
-        ),
-        (
-            "recovery",
-            "OnBootSec=3s\nOnUnitActiveSec=3s\nAccuracySec=1s",
         ),
         (
             "refresh",
@@ -100,13 +112,34 @@ fn validate_units() -> Result<()> {
     }
     Ok(())
 }
-fn deploy(bytes: &[u8]) -> Result<()> {
+type Units = Vec<(String, String)>;
+fn deployed(db: &Db) -> Result<Units> {
+    let manifest: Units = db.get("units")?.context("missing installation manifest")?;
+    for (name, expected) in &manifest {
+        ensure!(
+            !name.contains('/') && expected.starts_with(MARK),
+            "invalid unit manifest"
+        );
+        let path = format!("{UNIT}/{}", unit(name));
+        ensure!(
+            fs::read_to_string(&path)? == *expected,
+            "modified systemd unit {path}"
+        );
+    }
+    Ok(manifest)
+}
+fn deploy(bytes: &[u8], defs: &Units) -> Result<()> {
     fs::create_dir_all("/usr/local/sbin")?;
     atomic(BIN, bytes, 0o755)?;
     fs::set_permissions(BIN, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
-    for (name, data) in units() {
-        let path = format!("{UNIT}/{}", unit(&name));
+    for (name, data) in defs {
+        ensure!(
+            !name.contains('/') && data.starts_with(MARK),
+            "invalid service definition"
+        );
+        let path = format!("{UNIT}/{}", unit(name));
         atomic(&path, data.as_bytes(), 0o644)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
     }
     ctl(&["daemon-reload"])?;
     for f in ENABLED {
@@ -154,9 +187,34 @@ pub fn install(db: &Db, rollback: bool) -> Result<Value> {
             "unverified rollback binary"
         )
     }
-    if let Err(e) = deploy(&bytes) {
+    let current = if old.is_some() { deployed(db)? } else { vec![] };
+    let target = if rollback {
+        db.get::<Units>("previous-units")?
+            .context("missing rollback units")?
+    } else {
+        units()
+    };
+    let result = (|| -> Result<()> {
+        deploy(&bytes, &target)?;
+        let changed = old.as_ref().is_some_and(|d| d != &bytes);
+        if changed {
+            atomic(OLD, old.as_deref().context("missing predecessor")?, 0o600)?;
+        }
+        db.tx(|| {
+            if changed {
+                db.set(
+                    "previous",
+                    &hash(old.as_deref().context("missing predecessor")?),
+                )?;
+                db.set("previous-units", &current)?;
+            }
+            db.set("units", &target)?;
+            db.set("binary", &hash(&bytes))
+        })
+    })();
+    if let Err(e) = result {
         if let Some(data) = &old {
-            deploy(data)?;
+            deploy(data, &current)?;
         } else {
             for f in ENABLED {
                 let _ = ctl(&["disable", "--now", &unit(f)]);
@@ -165,13 +223,6 @@ pub fn install(db: &Db, rollback: bool) -> Result<Value> {
         }
         return Err(e);
     }
-    if let Some(data) = old
-        && data != bytes
-    {
-        atomic(OLD, &data, 0o600)?;
-        db.set("previous", &hash(&data))?
-    }
-    db.set("binary", &hash(&bytes))?;
     Ok(
         json!({"installed":BIN,"configured":db.get::<State>("active")?.is_some(),"sha256":hash(&bytes)}),
     )
@@ -197,26 +248,47 @@ pub fn uninstall(db: &Db, purge: bool) -> Result<Value> {
             "binary not managed"
         )
     }
-    policy::ready(db)?;
-    for f in ENABLED {
+    let _lock = db::lock()?;
+    ensure!(!db.has("pending")?, "pending change");
+    let resuming = db.has("maintenance")?;
+    if !resuming {
+        deployed(db)?;
+        if let Some(s) = db.get::<State>("active")? {
+            ensure!(
+                matches!(firewall::status(&s)?, "enforce" | "observe" | "missing"),
+                "unexpected firewall state"
+            );
+        }
+    }
+    let baseline = db.get::<host::Baseline>("sysctl")?.unwrap_or_default();
+    host::plan(&baseline, false)?;
+    db.set("maintenance", &"uninstall")?;
+    // Preflight is complete. Keep the recovery watcher until every other unit
+    // has stopped. If interrupted, repeating uninstall resumes the journal.
+    for f in [
+        "refresh.timer",
+        "monitor.timer",
+        "journal.service",
+        "boot.service",
+    ] {
         if Path::new(&format!("{UNIT}/{}", unit(f))).exists() {
             ctl(&["disable", "--now", &unit(f)])?
         }
     }
-    for f in ["monitor.service", "refresh.service", "recovery.service"] {
+    for f in ["monitor.service", "refresh.service"] {
         if Path::new(&format!("{UNIT}/{}", unit(f))).exists() {
             ctl(&["stop", &unit(f)])?
         }
     }
-    let _lock = db::lock()?;
-    policy::ready(db)?;
-    if db.get::<State>("active")?.is_some() {
+    host::transition(&baseline, &host::Baseline::default())?;
+    if db.has("active")? {
         firewall::remove()?;
     }
-    if let Some(b) = db.get::<host::Baseline>("sysctl")? {
-        host::transition(&b, false)?;
-        db.del("sysctl")?;
+    if Path::new(&format!("{UNIT}/{}", unit("recovery.path"))).exists() {
+        ctl(&["disable", "--now", &unit("recovery.path")])?;
+        ctl(&["stop", &unit("recovery.service")])?;
     }
+    db.del("sysctl")?;
     if Path::new(TOKEN).exists() {
         fs::remove_file(TOKEN)?;
     }
@@ -225,18 +297,23 @@ pub fn uninstall(db: &Db, purge: bool) -> Result<Value> {
     {
         fs::remove_file(OLD)?;
     }
-    let mirror = format!("{ROOT}/verified.json");
-    if Path::new(&mirror).exists() {
-        fs::remove_file(mirror)?;
+    for i in 0..2 {
+        let mirror = db::slot(i);
+        if Path::new(&mirror).exists() {
+            fs::remove_file(mirror)?;
+        }
     }
     if !purge {
         db.detach()?;
     }
     remove_files()?;
+    db.del("units")?;
+    db.del("previous-units")?;
+    db.del("maintenance")?;
     db.del("binary")?;
-    let _ = fs::remove_file("/run/vps-security/status.json");
+    let _ = fs::remove_file("/run/vps-security-v3/status.json");
     if purge {
-        for name in ["state.db", "state.db-shm", "state.db-wal", "verified.json"] {
+        for name in ["state.db", "state.db-shm", "state.db-wal"] {
             let path = format!("{ROOT}/{name}");
             if Path::new(&path).exists() {
                 fs::remove_file(path)?;
@@ -247,8 +324,17 @@ pub fn uninstall(db: &Db, purge: bool) -> Result<Value> {
 }
 pub fn update(tag: &str) -> Result<Value> {
     ensure!(
-        regex::Regex::new(r"^v2\.[0-9]+\.[0-9]+$")?.is_match(tag),
-        "expected v2.x.y"
+        regex::Regex::new(r"^v3\.[0-9]+\.[0-9]+$")?.is_match(tag),
+        "expected v3.x.y"
+    );
+    let version = |s: &str| {
+        s.split('.')
+            .map(str::parse::<u64>)
+            .collect::<std::result::Result<Vec<_>, _>>()
+    };
+    ensure!(
+        version(&tag[1..])? > version(env!("CARGO_PKG_VERSION"))?,
+        "update requires a newer release; use rollback for explicit reversal"
     );
     let arch = std::env::consts::ARCH;
     let asset = format!("vps-security-{arch}-linux-musl");
@@ -264,6 +350,34 @@ pub fn update(tag: &str) -> Result<Value> {
         );
         Ok(())
     };
+    ensure!(
+        capture(
+            "gh",
+            &[
+                "api",
+                &format!("repos/{repo}/releases/tags/{tag}"),
+                "--jq",
+                ".immutable and (.draft|not) and (.prerelease|not)"
+            ]
+        )
+        .is_some_and(|s| s.trim() == "true"),
+        "immutable stable release required"
+    );
+    let commit = capture(
+        "gh",
+        &[
+            "api",
+            &format!("repos/{repo}/commits/{tag}"),
+            "--jq",
+            ".sha",
+        ],
+    )
+    .context("cannot resolve release commit")?;
+    let commit = commit.trim();
+    ensure!(
+        commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit()),
+        "invalid release commit"
+    );
     fs::create_dir(&staging)?;
     let result = (|| -> Result<Value> {
         run(&[
@@ -277,6 +391,8 @@ pub fn update(tag: &str) -> Result<Value> {
             repo,
             "--signer-workflow",
             "baispig/vps-security/.github/workflows/release.yml",
+            "--source-digest",
+            commit,
             "--source-ref",
             &format!("refs/tags/{tag}"),
         ])?;

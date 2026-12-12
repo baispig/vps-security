@@ -31,7 +31,8 @@ v trust 2001:db8::8 --for 1h
 v health | grep '"ok":true'
 v export >/tmp/check.toml
 v plan /tmp/check.toml
-v apply /tmp/check.toml --commit
+digest=$(v plan /tmp/check.toml |sed -n 's/.*"policy_digest":"\([a-f0-9]*\)".*/\1/p')
+v apply /tmp/check.toml --commit --digest "$digest"
 v observe on
 v health | grep observe
 v observe off
@@ -43,9 +44,9 @@ v health
 v history | grep revision
 if v ban 127.0.0.1 --for 1h; then exit 1; fi
 if v list allow add 0.0.0.0/0; then exit 1; fi
-nft delete table inet vps_guard
+nft delete table inet vps_guard3
 v health --repair | grep '"ok":true'
-nft flush chain inet vps_guard sources
+nft flush chain inet vps_guard3 sources
 if v health --repair; then exit 1; fi
 nft list table inet other_application
 echo "PASS $PRETTY_NAME"

@@ -39,7 +39,7 @@ fn batch(b: &Ban, exists: bool) -> Result<Vec<u8>> {
         if (!insert && !exists) || (insert && b.until <= now()) {
             continue;
         }
-        let mut a = attr(1, b"vps_guard\0");
+        let mut a = attr(1, b"vps_guard3\0");
         a.extend(attr(2, format!("{set}\0").as_bytes()));
         let mut item = attr(0x8001, &attr(1, &ip));
         if insert {
@@ -58,6 +58,38 @@ pub fn change(b: &Ban, exists: bool) -> Result<()> {
     if data.len() == 40 {
         return Ok(());
     }
+    let count = if exists
+        && data.len() > 40
+        && u16::from_ne_bytes(data[20 + 4..20 + 6].try_into()?) == 0xa0e
+    {
+        let first = u32::from_ne_bytes(data[20..24].try_into()?) as usize;
+        if data.len() > 40 + first { 2 } else { 1 }
+    } else {
+        1
+    };
+    transaction(&data, count)
+}
+pub fn static_point(name: &str, ip: IpAddr, add: bool) -> Result<()> {
+    ensure!(matches!(name, "block" | "allow"), "invalid static set");
+    let (family, raw) = match ip {
+        IpAddr::V4(a) => (4, a.octets().to_vec()),
+        IpAddr::V6(a) => (6, a.octets().to_vec()),
+    };
+    let mut attributes = attr(1, format!("{}\0", firewall::TABLE).as_bytes());
+    attributes.extend(attr(2, format!("{name}ip{family}\0").as_bytes()));
+    let key = attr(0x8001, &attr(1, &raw));
+    attributes.extend(attr(0x8003, &attr(0x8001, &key)));
+    let mut data = msg(16, 1, 1, &[]);
+    data.extend(msg(
+        if add { 0xa0c } else { 0xa0e },
+        if add { 0x605 } else { 5 },
+        2,
+        &attributes,
+    ));
+    data.extend(msg(17, 1, 3, &[]));
+    transaction(&data, 1)
+}
+fn transaction(data: &[u8], mut remaining: usize) -> Result<()> {
     // SAFETY: owned descriptor, zero-initialized kernel address, and bounded I/O
     // buffers whose lifetimes cover each synchronous system call.
     unsafe {
@@ -90,13 +122,29 @@ pub fn change(b: &Ban, exists: bool) -> Result<()> {
             revents: 0,
         };
         let mut buf = [0u8; 4096];
-        let mut remaining = if exists && b.until > now() { 2 } else { 1 };
+
+        let mut seq = u32::from_ne_bytes(data[28..32].try_into()?);
         while remaining > 0 {
             ensure!(
                 libc::poll(&mut poll, 1, 2000) > 0,
                 "netlink acknowledgement timed out"
             );
-            let len = libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), 0);
+            let mut sender: libc::sockaddr_nl = std::mem::zeroed();
+            let mut slen = std::mem::size_of_val(&sender) as libc::socklen_t;
+            let len = libc::recvfrom(
+                fd,
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                libc::MSG_TRUNC,
+                (&mut sender as *mut libc::sockaddr_nl).cast(),
+                &mut slen,
+            );
+            ensure!(
+                sender.nl_pid == 0
+                    && sender.nl_family == libc::AF_NETLINK as u16
+                    && len <= buf.len() as isize,
+                "invalid netlink sender or truncated reply"
+            );
             ensure!(len >= 20, "short netlink reply");
             let mut off = 0;
             while off + 20 <= len as usize {
@@ -113,6 +161,11 @@ pub fn change(b: &Ban, exists: bool) -> Result<()> {
                 if err != 0 {
                     return Err(io::Error::from_raw_os_error(-err).into());
                 }
+                ensure!(
+                    remaining > 0 && u32::from_ne_bytes(buf[off + 8..off + 12].try_into()?) == seq,
+                    "unexpected ACK"
+                );
+                seq += 1;
                 remaining -= 1;
                 off += size.next_multiple_of(4);
             }
@@ -132,4 +185,291 @@ fn frame() -> Result<()> {
     assert_eq!(x[24], 12);
     assert!(x.windows(4).any(|s| s == [192, 0, 2, 9]));
     Ok(())
+}
+
+// Linux nf_tables.h GETSETELEM. Keep a single bounded datagram in memory.
+// A missing/malformed multipart terminator is never a successful empty dump.
+fn walk(mut buf: &[u8], mut cb: impl FnMut(u16, &[u8]) -> Result<()>) -> Result<()> {
+    while !buf.is_empty() {
+        ensure!(buf.len() >= 4, "short attribute");
+        let n = u16::from_ne_bytes(buf[..2].try_into()?) as usize;
+        let padded = n.next_multiple_of(4);
+        ensure!(n >= 4 && padded <= buf.len(), "invalid attribute length");
+        cb(
+            u16::from_ne_bytes(buf[2..4].try_into()?) & 0x3fff,
+            &buf[4..n],
+        )?;
+        buf = &buf[padded..];
+    }
+    Ok(())
+}
+#[derive(Clone, Copy, Debug)]
+pub struct Element {
+    pub addr: u128,
+    pub end: bool,
+    pub remaining: Option<u64>,
+}
+fn element(data: &[u8]) -> Result<Element> {
+    let (mut addr, mut end, mut remaining) = (None, false, None);
+    walk(data, |tag, bytes| {
+        match tag {
+            1 => walk(bytes, |key, raw| {
+                ensure!(key == 1, "unexpected key");
+                addr = Some(match raw.len() {
+                    4 => u32::from_be_bytes(raw.try_into()?) as u128,
+                    16 => u128::from_be_bytes(raw.try_into()?),
+                    _ => bail!("bad address length"),
+                });
+                Ok(())
+            })?,
+            3 => end = u32::from_be_bytes(bytes.try_into()?) & 1 != 0,
+            5 => remaining = Some(u64::from_be_bytes(bytes.try_into()?)),
+            10 => bail!("unsupported concatenated key"),
+            _ => {}
+        };
+        Ok(())
+    })?;
+    Ok(Element {
+        addr: addr.context("missing element key")?,
+        end,
+        remaining,
+    })
+}
+// Kernel generation changes invalidate even dumps of unrelated sets. Discard
+// the partial result. Only a retry of this one dump excludes timed writes.
+fn snapshot<T>(mut read: impl FnMut() -> Result<T>) -> Result<T> {
+    match read() {
+        Err(e)
+            if e.downcast_ref::<io::Error>()
+                .is_some_and(|e| e.kind() == io::ErrorKind::Interrupted) =>
+        {
+            let _gate = db::named_lock("netlink")?;
+            read()
+        }
+        result => result,
+    }
+}
+pub fn dump<T: Default>(set: &str, visit: impl Fn(&mut T, Element)) -> Result<T> {
+    snapshot(|| {
+        let mut output = T::default();
+        let mut a = attr(1, format!("{}\0", firewall::TABLE).as_bytes());
+        a.extend(attr(2, format!("{set}\0").as_bytes()));
+        request(13, &a, |packet| {
+            walk(packet, |tag, value| {
+                if tag == 3 {
+                    walk(value, |_, e| {
+                        visit(&mut output, element(e)?);
+                        Ok(())
+                    })?;
+                }
+                Ok(())
+            })
+        })?;
+        Ok(output)
+    })
+}
+fn request(op: u16, a: &[u8], mut visit: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
+    let req = msg(0x0a00 | op, 0x301, 11, a);
+    // SAFETY: fd is owned for the entire loop. sendto/recvfrom receive exact buffer
+    // lengths. The sender must be the kernel. All message slices are bounds-checked.
+    unsafe {
+        let fd = libc::socket(
+            libc::AF_NETLINK,
+            libc::SOCK_RAW | libc::SOCK_CLOEXEC,
+            libc::NETLINK_NETFILTER,
+        );
+        if fd < 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        let _sock = OwnedFd::from_raw_fd(fd);
+        let mut addr: libc::sockaddr_nl = std::mem::zeroed();
+        addr.nl_family = libc::AF_NETLINK as _;
+        let size = std::mem::size_of_val(&addr) as libc::socklen_t;
+        if libc::sendto(
+            fd,
+            req.as_ptr().cast(),
+            req.len(),
+            0,
+            (&addr as *const libc::sockaddr_nl).cast(),
+            size,
+        ) < 0
+        {
+            return Err(io::Error::last_os_error().into());
+        }
+        let mut buf = vec![0u8; 131072];
+        let mut poll = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        loop {
+            ensure!(libc::poll(&mut poll, 1, 3000) > 0, "set dump timeout");
+            let mut n = size;
+            let len = libc::recvfrom(
+                fd,
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                libc::MSG_TRUNC,
+                (&mut addr as *mut libc::sockaddr_nl).cast(),
+                &mut n,
+            );
+            if len < 0 {
+                return Err(io::Error::last_os_error().into());
+            }
+            ensure!(
+                len >= 16 && len as usize <= buf.len() && n == size && addr.nl_pid == 0,
+                "invalid kernel datagram"
+            );
+            let mut data = &buf[..len as usize];
+            while !data.is_empty() {
+                ensure!(data.len() >= 16, "short reply");
+                let length = u32::from_ne_bytes(data[..4].try_into()?) as usize;
+                let ty = u16::from_ne_bytes(data[4..6].try_into()?);
+                let flags = u16::from_ne_bytes(data[6..8].try_into()?);
+                ensure!(
+                    length >= 16
+                        && length.next_multiple_of(4) <= data.len()
+                        && u32::from_ne_bytes(data[8..12].try_into()?) == 11,
+                    "invalid netlink frame"
+                );
+                if flags & 16 != 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "netlink dump interrupted by a concurrent update",
+                    )
+                    .into());
+                }
+                if ty == 3 {
+                    ensure!(
+                        length == 16 || (length >= 20 && data[16..20] == [0; 4]),
+                        "kernel dump failed"
+                    );
+                    return Ok(());
+                }
+                ensure!(length >= 20, "short nfgenmsg");
+                if ty == 2 {
+                    return Err(io::Error::from_raw_os_error(-i32::from_ne_bytes(
+                        data[16..20].try_into()?,
+                    ))
+                    .into());
+                }
+                ensure!(ty == (0x0a00 | (op - 1)), "unexpected netlink reply");
+                if data[16] == 1 {
+                    visit(&data[20..length])?;
+                }
+                data = &data[length.next_multiple_of(4)..];
+            }
+        }
+    }
+}
+#[test]
+fn truncated_attributes() {
+    for b in [&[][..], &[1, 2], &[0, 0, 1, 0], &[6, 0, 1, 0, 0]] {
+        assert!(element(b).is_err())
+    }
+}
+
+fn own_table(bytes: &[u8]) -> bool {
+    bytes.strip_suffix(&[0]) == Some(firewall::TABLE.as_bytes())
+}
+pub fn table() -> Result<Option<u32>> {
+    let mut found = None;
+    request(1, &[], |data| {
+        let mut own = false;
+        let mut flags = 0;
+        walk(data, |t, b| {
+            match t {
+                1 => own = own_table(b),
+                2 => flags = u32::from_be_bytes(b.try_into()?),
+                _ => {}
+            }
+            Ok(())
+        })?;
+        if own {
+            found = Some(flags)
+        }
+        Ok(())
+    })?;
+    Ok(found)
+}
+pub fn counters() -> Result<(i64, i64)> {
+    let mut pair = (None, None);
+    let filter = attr(1, format!("{}\0", firewall::TABLE).as_bytes());
+    request(19, &filter, |data| {
+        let mut own = false;
+        let mut index = 0;
+        let mut packets = 0;
+        walk(data, |t, b| {
+            match t {
+                1 => own = own_table(b),
+                2 => {
+                    index = match b {
+                        b"dropped\0" => 1,
+                        b"observed\0" => 2,
+                        _ => 0,
+                    }
+                }
+                4 if own && index != 0 => walk(b, |tag, raw| {
+                    if tag == 2 {
+                        packets = i64::try_from(u64::from_be_bytes(raw.try_into()?))?
+                    }
+                    Ok(())
+                })?,
+                _ => {}
+            }
+            Ok(())
+        })?;
+        if own {
+            match index {
+                1 => pair.0 = Some(packets),
+                2 => pair.1 = Some(packets),
+                _ => {}
+            }
+        }
+        Ok(())
+    })?;
+    Ok((
+        pair.0.context("missing drop counter")?,
+        pair.1.context("missing observation counter")?,
+    ))
+}
+pub fn structure() -> Result<String> {
+    snapshot(read_structure)
+}
+fn read_structure() -> Result<String> {
+    let mut h = Sha256::new();
+    h.update(table()?.context("table missing")?.to_be_bytes());
+    let filter = attr(1, format!("{}\0", firewall::TABLE).as_bytes());
+    for op in [4, 7, 10] {
+        request(op, &filter, |data| {
+            let mut own = false;
+            walk(data, |tag, b| {
+                if tag == 1 {
+                    own = own_table(b);
+                }
+                if !own {
+                    return Ok(());
+                }
+                // Only stable fields of chains, rule expressions and set definitions.
+                let keep = match op {
+                    4 => matches!(tag, 3 | 4 | 5 | 7 | 10 | 12),
+                    7 => matches!(tag, 2 | 4 | 5 | 7),
+                    10 => matches!(tag,2..=9|11..=13|15|17|18),
+                    _ => false,
+                };
+                if keep {
+                    h.update(op.to_be_bytes());
+                    h.update(tag.to_be_bytes());
+                    h.update((b.len() as u64).to_be_bytes());
+                    h.update(b);
+                }
+                Ok(())
+            })?;
+            if own {
+                h.update([255]);
+            }
+            Ok(())
+        })?;
+    }
+    Ok(format!("{:x}", h.finalize()))
 }

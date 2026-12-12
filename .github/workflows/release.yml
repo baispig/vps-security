@@ -1,7 +1,7 @@
 name: Signed Linux release
 on:
   push:
-    tags: ['v2.*.*']
+    tags: ['v3.*.*']
 permissions:
   contents: read
 jobs:
@@ -51,4 +51,7 @@ jobs:
       - name: Publish only the tested artifacts
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" --verify-tag --title "VPS Security $GITHUB_REF_NAME" --latest --notes-file "docs/releases/$GITHUB_REF_NAME.md" dist/*
+        run: |
+          set -euo pipefail
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "VPS Security $GITHUB_REF_NAME" --latest --notes-file "docs/releases/$GITHUB_REF_NAME.md" dist/*
+          test "$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$GITHUB_REF_NAME" --jq .immutable)" = true

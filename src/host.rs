@@ -38,7 +38,7 @@ fn render(data: &Settings) -> String {
     }
     out
 }
-pub fn transition(old: &Baseline, enable: bool) -> Result<Baseline> {
+pub fn plan(old: &Baseline, enable: bool) -> Result<Baseline> {
     let current = kernel();
     let path = Path::new(SYSCTL);
     if path.exists() {
@@ -69,7 +69,38 @@ pub fn transition(old: &Baseline, enable: bool) -> Result<Baseline> {
             }
         }
     }
-    let changes = if enable { &next.after } else { &old.before };
+    Ok(next)
+}
+pub fn matches(target: &Baseline) -> bool {
+    let current = kernel();
+    target.after.iter().all(|(k, v)| current.get(k) == Some(v))
+        && (target.after.is_empty()
+            || fs::read_to_string(SYSCTL).ok() == Some(render(&target.after)))
+}
+pub fn transition(old: &Baseline, next: &Baseline) -> Result<()> {
+    let current = kernel();
+    let path = Path::new(SYSCTL);
+    ensure!(!path.is_symlink(), "unsafe sysctl link");
+    if path.exists() {
+        let existing = fs::read_to_string(path)?;
+        ensure!(
+            (!old.after.is_empty() && existing == render(&old.after))
+                || (!next.after.is_empty() && existing == render(&next.after)),
+            "sysctl conflict"
+        )
+    }
+    let changes = if next.after.is_empty() {
+        &old.before
+    } else {
+        &next.after
+    };
+    for (k, v) in changes {
+        let orig = old.after.get(k).or_else(|| next.before.get(k));
+        ensure!(
+            current.get(k) == Some(v) || current.get(k) == orig,
+            "sysctl changed outside transaction: {k}"
+        );
+    }
     let mut touched = vec![];
     let run = (|| -> Result<()> {
         for (k, v) in changes {
@@ -96,7 +127,7 @@ pub fn transition(old: &Baseline, enable: bool) -> Result<Baseline> {
         }
         return Err(err);
     }
-    Ok(next)
+    Ok(())
 }
 pub fn services() -> Vec<String> {
     [
@@ -218,17 +249,61 @@ pub fn score(db: &Db) -> Result<Value> {
         json!({"score":(good*100).checked_div(count),"assessed":count,"total":checks.len(),"checks":checks,"ports":ports,"cached_updates":pending}),
     )
 }
-fn file_hash(path: &Path) -> Option<String> {
-    let info = path.symlink_metadata().ok()?;
-    if !info.is_file() || info.len() > 2 * 1024 * 1024 {
-        return None;
+fn file_hash(path: &Path) -> Result<Option<String>> {
+    use std::{
+        io::Read,
+        os::fd::{AsRawFd, FromRawFd},
+        path::Component,
+    };
+    let mut dir = fs::File::open("/")?;
+    let mut parts = path.components().peekable();
+    ensure!(parts.next() == Some(Component::RootDir), "nonabsolute");
+    while let Some(part) = parts.next() {
+        let Component::Normal(name) = part else {
+            bail!("invalid path")
+        };
+        let c = std::ffi::CString::new(name.as_encoded_bytes())?;
+        let final_part = parts.peek().is_none();
+        let flags = if final_part {
+            libc::O_RDONLY | libc::O_NOCTTY | libc::O_NONBLOCK
+        } else {
+            libc::O_PATH | libc::O_DIRECTORY
+        };
+        // SAFETY: the parent fd stays open and the component is NUL terminated.
+        let fd = unsafe {
+            libc::openat(
+                dir.as_raw_fd(),
+                c.as_ptr(),
+                flags | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+            )
+        };
+        if fd < 0 {
+            let e = std::io::Error::last_os_error();
+            if e.kind() == std::io::ErrorKind::NotFound {
+                return Ok(None);
+            }
+            return Err(e.into());
+        }
+        // SAFETY: take ownership of the new descriptor exactly once.
+        dir = unsafe { fs::File::from_raw_fd(fd) };
     }
-    Some(format!(
+    let info = dir.metadata()?;
+    if info.is_dir() {
+        return Ok(None);
+    }
+    ensure!(
+        info.is_file() && info.len() <= 2097152,
+        "unsupported or oversized file"
+    );
+    let mut data = Vec::new();
+    dir.take(2097153).read_to_end(&mut data)?;
+    ensure!(data.len() <= 2097152, "file grew during inspection");
+    Ok(Some(format!(
         "{:o}:{}:{}",
         info.mode(),
         info.uid(),
-        hash(&fs::read(path).ok()?)
-    ))
+        hash(&data)
+    )))
 }
 pub fn inventory() -> Value {
     let mut paths: Vec<_> = [
@@ -315,6 +390,7 @@ pub fn inventory() -> Value {
             }
         }
     }
+    let mut skipped = BTreeMap::new();
     let files: BTreeMap<_, _> = paths
         .into_iter()
         .filter_map(|p| {
@@ -327,15 +403,21 @@ pub fn inventory() -> Value {
             {
                 permissions.push(p.clone())
             }
-            let h = file_hash(&p)?;
+            let h = match file_hash(&p) {
+                Ok(x) => x?,
+                Err(e) => {
+                    skipped.insert(p, e.to_string());
+                    return None;
+                }
+            };
             Some((p, h))
         })
         .collect();
-    json!({"files":files,"listeners":listeners(),"uid_zero":uid_zero,"permission_review":permissions})
+    json!({"unreadable":skipped,"files":files,"listeners":listeners(),"uid_zero":uid_zero,"permission_review":permissions})
 }
 pub fn drift(before: &Value, current: &Value) -> Vec<String> {
     let mut changes = vec![];
-    for key in ["listeners", "uid_zero", "permission_review"] {
+    for key in ["listeners", "uid_zero", "permission_review", "unreadable"] {
         if before[key] != current[key] {
             changes.push(key.to_owned());
         }
@@ -357,10 +439,16 @@ pub fn audit(db: &Db, record: bool) -> Result<Value> {
     }
     Ok(
         json!({"assessment":score(db)?,"services":services(),"changes":changes,"baseline_recorded":record,
- "uid_zero":current["uid_zero"],"permissions":current["permission_review"],
+ "unreadable":current["unreadable"],"uid_zero":current["uid_zero"],"permissions":current["permission_review"],
  "disk":capture("df",&["-h","/","/var/log"]),"journal":capture("journalctl",&["--disk-usage"]),
  "load":fs::read_to_string("/proc/loadavg").ok(),"free":capture("free",&["-m"]),
  "ssh_recent":capture("journalctl",&["-q","--no-pager","-o","short-iso","-n","10","-g","^Accepted ","_COMM=sshd","_COMM=sshd-session","_COMM=sshd-auth","_UID=0"]),
  "backend":capture("iptables",&["-V"]), "nftables":capture("nft",&["--version"]),"ipv6":Path::new("/proc/net/if_inet6").exists()}),
     )
+}
+
+pub fn hardened() -> bool {
+    let sys = kernel();
+    BASE.iter()
+        .all(|(k, min)| sys.get(*k).is_none_or(|v| v >= min))
 }

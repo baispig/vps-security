@@ -28,6 +28,7 @@ pub fn report(db: &Db, d: &str) -> Result<Value> {
     Ok(v)
 }
 fn drain(db: &Db) -> Result<()> {
+    let _sender = db::named_lock("notifications")?;
     if !Path::new(TOKEN).is_file() {
         return Ok(());
     }
@@ -79,7 +80,8 @@ pub fn telegram(db: &Db, action: &str) -> Result<Value> {
                     && regex::Regex::new(r"^\d{5,20}:[A-Za-z0-9_-]{25,100}$")?.is_match(&token),
                 "invalid credential format"
             );
-            fs::create_dir_all("/etc/vps-security")?;
+            let _l = db::named_lock("notifications")?;
+            fs::create_dir_all("/etc/vps-security-v3")?;
             db.0.execute("DELETE FROM queue", [])?;
             atomic(
                 TOKEN,
@@ -88,6 +90,7 @@ pub fn telegram(db: &Db, action: &str) -> Result<Value> {
             )?;
         }
         "disable" => {
+            let _l = db::named_lock("notifications")?;
             if Path::new(TOKEN).exists() {
                 fs::remove_file(TOKEN)?;
             }
@@ -122,6 +125,10 @@ pub fn run(db: &Db) -> Result<Value> {
             return Err(e);
         }
     };
+    db.set(
+        "last-check",
+        &json!({"at":now(),"generation":health["generation"],"ok":health["ok"]}),
+    )?;
     if health["ok"] != true {
         db.alert("health", "Check protection status and feed freshness")?;
     }

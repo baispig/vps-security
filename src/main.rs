@@ -10,15 +10,16 @@ use std::{
     path::Path,
     process::Command,
 };
+mod config;
 mod db;
 mod firewall;
 mod model;
 mod netlink;
 use db::Db;
 use model::*;
-const ROOT: &str = "/var/lib/vps-guard";
-const TOKEN: &str = "/etc/vps-security/telegram.json";
-const SYSCTL: &str = "/etc/sysctl.d/94-vps-security.conf";
+const ROOT: &str = "/var/lib/vps-security-v3";
+const TOKEN: &str = "/etc/vps-security-v3/telegram.json";
+const SYSCTL: &str = "/etc/sysctl.d/94-vps-security-v3.conf";
 fn now() -> i64 {
     time::OffsetDateTime::now_utc().unix_timestamp()
 }
@@ -72,12 +73,13 @@ mod kernel_tests {
         let mut s = State::default();
         s.policy.asns.clear();
         s.policy.drop_feed = false;
+        s.policy.profile = "custom".into();
         s.policy.guard = true;
         s.policy.rate = true;
         s.policy.block = vec![net("192.0.2.0/28")?];
         s.policy.mode = "docker".into();
         s.policy.ports = vec![80, 443];
-        firewall::apply(&mut s, &[], false)?;
+        firewall::apply(&mut s, &[])?;
         assert_eq!(firewall::counters()?, (0, 0));
         for addr in ["192.0.2.44", "2001:db8::42", "2001:db8:20::/64"] {
             let mut b = Ban {
@@ -91,7 +93,7 @@ mod kernel_tests {
                 until: now() + 60,
             };
             firewall::timed(&b, false)?;
-            let data = capture("nft", &["list", "table", "inet", "vps_guard"]).unwrap();
+            let data = capture("nft", &["list", "table", "inet", "vps_guard3"]).unwrap();
             assert!(data.contains(addr), "{data}");
             assert_eq!(firewall::status(&s)?, "enforce");
             b.until += 300;
@@ -99,8 +101,9 @@ mod kernel_tests {
             b.until = 0;
             firewall::timed(&b, true)?;
         }
+        let old = s.clone();
         s.policy.allow = vec![net("192.0.2.6")?];
-        firewall::apply(&mut s, &[], true)?;
+        firewall::patch(&old, &mut s)?;
         assert_eq!(firewall::status(&s)?, "enforce");
         let db = Db::prepare(rusqlite::Connection::open_in_memory()?)?;
         s.policy.ipv6_prefix = 64;
@@ -175,7 +178,6 @@ enum Action {
         file: String,
     },
     /// Replace policy using a TOML file (preview unless --commit)
-    #[command(alias = "import")]
     Apply {
         file: String,
         #[arg(long)]
@@ -184,6 +186,8 @@ enum Action {
         safe: bool,
         #[arg(long)]
         accept_dshield: bool,
+        #[arg(long)]
+        digest: Option<String>,
     },
     Profile {
         level: String,
@@ -216,13 +220,21 @@ enum Action {
     Export,
     Refresh {
         #[arg(long)]
-        accept_change: bool,
+        approve: Option<String>,
     },
-    Confirm,
+    /// Show exact cached CIDR additions and removals before approval
+    Candidate {
+        source: String,
+    },
+    Confirm {
+        code: String,
+    },
     Cancel,
     History,
     Revert {
         id: i64,
+        #[arg(long)]
+        accept_dshield: bool,
         #[arg(long)]
         commit: bool,
     },
@@ -295,29 +307,17 @@ enum Action {
     #[command(hide = true)]
     Monitor,
 }
-fn load_toml(file: &str) -> Result<Policy> {
-    let path = Path::new(file);
-    let info = path.symlink_metadata()?;
-    ensure!(
-        info.is_file() && info.len() <= 8388608,
-        "expected regular TOML file"
-    );
-    let p: Policy = toml::from_str(&fs::read_to_string(path)?)?;
-    p.validate()?;
-    Ok(p)
-}
-fn policy_change(db: &Db, mut p: Policy, commit: bool, safe: bool, accept: bool) -> Result<Value> {
+fn policy_change(
+    db: &Db,
+    old: Option<State>,
+    mut p: Policy,
+    commit: bool,
+    safe: bool,
+    accept: bool,
+) -> Result<Value> {
     policy::ready(db)?;
-    let old = db.get::<State>("active")?;
     let base = old.as_ref().map_or(0, |s| s.generation);
-    p.allow.sort();
-    p.allow.dedup();
-    p.block.sort();
-    p.block.dedup();
-    p.ports.sort();
-    p.ports.dedup();
-    p.asns.sort();
-    p.asns.dedup();
+    p.normalize();
     if !commit {
         return policy::preview(old.as_ref(), &p);
     }
@@ -331,27 +331,39 @@ fn policy_change(db: &Db, mut p: Policy, commit: bool, safe: bool, accept: bool)
             ..prev.clone()
         }
     } else {
-        feeds::build(db, p, old.as_ref(), false)?
+        feeds::build(db, p, old.as_ref(), None)?
     };
     policy::stage(db, state, base, false, safe)
 }
 fn summary(db: &Db) -> Result<Value> {
     let pending = db.get::<policy::Pending>("pending")?;
-    let s = if let Some(p) = &pending {
-        Some(p.next.clone())
+    let h = if let Some(p) = &pending {
+        db::Head::from_state(&p.next)
+    } else if db.has("active")? {
+        db.head()?
     } else {
-        db.get::<State>("active")?
+        ensure!(
+            !db.has("head")? && db.generation()? == 0,
+            "inconsistent active state, run health --repair"
+        );
+        return Ok(json!({"configured":false,"sampled_at":now()}));
     };
-    let Some(s) = s else {
-        return Ok(json!({"configured":false}));
+    let s = &h.policy;
+    let firewall = firewall::structure(&h)?;
+    let (drops, obs) = match firewall {
+        "enforce" | "observe" => firewall::counters()?,
+        _ => (0, 0),
     };
-    let (drops, obs) = firewall::counters().unwrap_or_default();
-    Ok(
-        json!({"configured":true,"firewall":firewall::status(&s)?,"pending_until":pending.map(|p|p.deadline),
- "generation":s.generation,"mode":s.policy.mode,"profile":s.policy.profile,"guard":s.policy.guard,"ssh":s.policy.ssh_port,
- "active_entries":db.bans()?.len(),"drops_since_reload":drops,"observed_since_reload":obs,"feed_count":s.feeds.len(),
- "stale_count":s.stale.len(),"telegram":Path::new(TOKEN).exists()}),
-    )
+    let mut view = json!({"configured":true,"firewall":firewall,"sampled_at":now(),"boot_id":policy::boot()?,
+    "confirmation_code":pending.as_ref().map(|p|&p.confirmation),"pending_until":pending.as_ref().map(|p|p.deadline),"confirmed_generation":db.generation()?,
+    "generation":h.generation,"mode":s.mode,"profile":s.profile,"guard":s.guard,"rate":s.rate,"harden":s.harden,"heal":s.heal,"ssh":s.ssh_port,
+    "active_entries":db.count_bans()?,"drops_since_reload":drops,"observed_since_reload":obs,
+    "feed_count":h.feeds,"stale_count":h.stale,"telegram":Path::new(TOKEN).exists(),"last_deep_check":db.get::<Value>("last-check")?,
+    "receipt":db.get::<Value>("receipt")?});
+    if pending.is_some() {
+        view["phase"] = json!("candidate; SSH decisions queued until confirmation")
+    }
+    Ok(view)
 }
 fn execute(db: &Db, act: Action, language: &str) -> Result<Value> {
     use Action::*;
@@ -392,6 +404,9 @@ fn execute(db: &Db, act: Action, language: &str) -> Result<Value> {
                 language: language.into(),
                 ..Policy::default()
             };
+            if observe || heal {
+                p.profile = "custom".into();
+            }
             if p.mode != "host" {
                 p.ports = vec![80, 443];
             }
@@ -406,7 +421,7 @@ fn execute(db: &Db, act: Action, language: &str) -> Result<Value> {
             if let Some(n) = ssh_port {
                 p.ssh_port = n;
             }
-            policy_change(db, p, true, safe, false)
+            policy_change(db, None, p, true, safe, false)
         }
         Plan { file } => execute(
             db,
@@ -415,6 +430,7 @@ fn execute(db: &Db, act: Action, language: &str) -> Result<Value> {
                 commit: false,
                 safe: false,
                 accept_dshield: false,
+                digest: None,
             },
             language,
         ),
@@ -423,41 +439,58 @@ fn execute(db: &Db, act: Action, language: &str) -> Result<Value> {
             commit,
             safe,
             accept_dshield,
+            digest,
         } => {
-            let mut p = load_toml(&file)?;
+            let (mut p, base) = config::load(&file)?;
+            let old = db.get::<State>("active")?;
+            ensure!(
+                old.as_ref().map_or(0, |s| s.generation) == base,
+                "stale plan; export and review again"
+            );
             if let Some((ip, port)) = peer() {
                 p.admin = Some(ip);
                 p.ssh_port = port;
             }
-            policy_change(db, p, commit, safe, accept_dshield)
+            p.normalize();
+            if commit {
+                ensure!(
+                    digest.as_deref() == Some(p.digest(base)?.as_str()),
+                    "use plan first; missing or mismatched --digest"
+                )
+            }
+            policy_change(db, old, p, commit, safe, accept_dshield)
         }
         Profile {
             level,
             commit,
             safe,
         } => {
-            let mut p = db.state()?.policy;
+            let old = db.state()?;
+            let mut p = old.policy.clone();
             p.preset(&level)?;
-            policy_change(db, p, commit, safe, false)
+            policy_change(db, Some(old), p, commit, safe, false)
         }
         Rotate => {
             let (ip, port) = peer().context("use an SSH login")?;
-            let mut p = db.state()?.policy;
+            let old = db.state()?;
+            let mut p = old.policy.clone();
             p.admin = Some(ip);
             p.ssh_port = port;
-            policy_change(db, p, true, true, false)
+            policy_change(db, Some(old), p, true, true, false)
         }
         Harden { mode, commit } => {
-            let mut p = db.state()?.policy;
+            let old = db.state()?;
+            let mut p = old.policy.clone();
             p.harden = mode == "on";
             p.profile = "custom".into();
-            policy_change(db, p, commit, false, false)
+            policy_change(db, Some(old), p, commit, false, false)
         }
         Observe { mode } => {
-            let mut p = db.state()?.policy;
+            let old = db.state()?;
+            let mut p = old.policy.clone();
             p.observe = mode == "on";
             p.profile = "custom".into();
-            policy_change(db, p, true, false, false)
+            policy_change(db, Some(old), p, true, false, false)
         }
         List {
             kind,
@@ -465,7 +498,8 @@ fn execute(db: &Db, act: Action, language: &str) -> Result<Value> {
             cidr,
             safe,
         } => {
-            let mut p = db.state()?.policy;
+            let old = db.state()?;
+            let mut p = old.policy.clone();
             let entry = net(&cidr)?;
             let list = match kind.as_str() {
                 "allow" => &mut p.allow,
@@ -480,30 +514,47 @@ fn execute(db: &Db, act: Action, language: &str) -> Result<Value> {
                 }
                 _ => bail!("add or del"),
             }
-            policy_change(db, p, true, safe, false)
+            policy_change(db, Some(old), p, true, safe, false)
         }
         Export => {
-            let mut p = db.state()?.policy;
-            p.admin = None;
-            println!("{}", toml::to_string_pretty(&p)?);
+            let s = db.state()?;
+            println!("{}", config::export(&s.policy, s.generation)?);
             Ok(Value::Null)
         }
-        Refresh { accept_change } => {
+        Refresh { approve } => {
             policy::ready(db)?;
             let old = db.state()?;
-            let result = feeds::build(db, old.policy.clone(), Some(&old), accept_change)
+            let result = feeds::build(db, old.policy.clone(), Some(&old), approve.as_deref())
                 .and_then(|s| policy::stage(db, s, old.generation, true, false));
             if result.is_err() {
                 db.alert("refresh", "Feed refresh failed; inspect local logs")?;
             }
             result
         }
-        Confirm => policy::finish(db, "confirm"),
-        Cancel => policy::finish(db, "cancel"),
+        Candidate { source } => feeds::inspect(db, &source),
+        Confirm { code } => policy::finish(db, "confirm", Some(&code)),
+        Cancel => policy::finish(db, "cancel", None),
         History => db.history(),
-        Revert { id, commit } => {
+        Revert {
+            id,
+            commit,
+            accept_dshield,
+        } => {
             let mut s = db.revision(id)?;
             let old = db.state()?;
+            // A policy revision reuses current verified sources whenever possible.
+            for (name, current) in &old.feeds {
+                if s.feeds.contains_key(name) {
+                    s.feeds.insert(name.clone(), current.clone());
+                }
+            }
+            for (name, f) in &s.feeds {
+                feeds::validate(name, f, None)?;
+            }
+            ensure!(
+                !commit || !s.policy.dshield || old.policy.dshield || accept_dshield,
+                "review DShield terms; use --accept-dshield"
+            );
             if let Some((ip, port)) = peer() {
                 s.policy.admin = Some(ip);
                 s.policy.ssh_port = port;
@@ -519,9 +570,7 @@ fn execute(db: &Db, act: Action, language: &str) -> Result<Value> {
             dry_run,
         } => {
             let seconds = duration(&ttl)?;
-            if !dry_run {
-                guard::manual(db, "manual", ip.to_canonical(), Some(seconds))?;
-            }
+            guard::manual(db, "manual", ip.to_canonical(), Some(seconds), dry_run)?;
             Ok(json!({"address":ip,"seconds":seconds,"dry_run":dry_run}))
         }
         Unban { ip, auto } => {
@@ -530,6 +579,7 @@ fn execute(db: &Db, act: Action, language: &str) -> Result<Value> {
                 if auto { "auto" } else { "manual" },
                 ip.to_canonical(),
                 None,
+                false,
             )?;
             Ok(json!({"unbanned":ip}))
         }
@@ -543,7 +593,7 @@ fn execute(db: &Db, act: Action, language: &str) -> Result<Value> {
             } else {
                 Some(duration(&ttl.context("--for or --revoke")?)?)
             };
-            guard::manual(db, "trust", ip.to_canonical(), secs)?;
+            guard::manual(db, "trust", ip.to_canonical(), secs, false)?;
             Ok(json!({"ssh_exception":ip,"seconds":secs}))
         }
         Bans => Ok(json!(db.bans()?)),
@@ -572,25 +622,37 @@ fn execute(db: &Db, act: Action, language: &str) -> Result<Value> {
             ui::menu(db, language)?;
             Ok(Value::Null)
         }
-        Boot => policy::finish(db, "boot"),
-        Tick => policy::finish(db, "tick"),
+        Boot => policy::finish(db, "boot", None),
+        Tick => {
+            // Started by recovery.path only while a candidate is outstanding.
+            loop {
+                let result = policy::finish(db, "tick", None)?;
+                if !result.is_null() || !db.has("pending")? {
+                    return Ok(result);
+                }
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+        }
         Listen => {
             guard::listen(db)?;
             Ok(Value::Null)
         }
         Monitor => {
             let v = monitor::run(db)?;
-            if let Ok(s) = summary(db) {
+            if let Ok(mut s) = summary(db) {
+                if let Some(fields) = s.as_object_mut() {
+                    fields.remove("confirmation_code");
+                }
                 fs::DirBuilder::new()
                     .recursive(true)
-                    .create("/run/vps-security")?;
+                    .create("/run/vps-security-v3")?;
                 atomic(
-                    "/run/vps-security/status.json",
+                    "/run/vps-security-v3/status.json",
                     &serde_json::to_vec(&s)?,
                     0o644,
                 )?;
                 fs::set_permissions(
-                    "/run/vps-security/status.json",
+                    "/run/vps-security-v3/status.json",
                     fs::Permissions::from_mode(0o644),
                 )?;
             }
@@ -606,16 +668,24 @@ fn entry() -> Result<()> {
         return feeds::worker(&source);
     }
     if matches!(act, Action::Template) {
-        println!("{}", toml::to_string_pretty(&Policy::default())?);
+        println!("{}", config::export(&Policy::default(), 0)?);
         return Ok(());
     }
     if unsafe { libc::geteuid() } != 0 {
         if matches!(act, Action::Status) {
-            println!(
-                "{}",
-                fs::read_to_string("/run/vps-security/status.json")
-                    .context("no public status snapshot yet")?
-            );
+            let mut summary: Value = serde_json::from_slice(
+                &fs::read("/run/vps-security-v3/status.json").context("no status snapshot yet")?,
+            )?;
+            let stale = summary["boot_id"] != policy::boot()?
+                || !summary["sampled_at"]
+                    .as_i64()
+                    .is_some_and(|t| (0..=125).contains(&now().saturating_sub(t)));
+            summary["expired"] = json!(stale);
+            if stale {
+                summary["firewall"] = json!("unknown")
+            }
+            println!("{summary}");
+            ensure!(!stale, "stale status");
             return Ok(());
         }
         bail!("use sudo --preserve-env=SSH_CONNECTION vps-security ...")
@@ -628,6 +698,11 @@ fn entry() -> Result<()> {
         );
         libc::umask(0o077);
     }
+    ensure!(
+        !Path::new("/var/lib/vps-guard/state.db").exists()
+            && !Path::new("/etc/sysctl.d/94-vps-security.conf").exists(),
+        "conflicting existing installation; no automatic migration"
+    );
     fs::create_dir_all(ROOT)?;
     let info = fs::symlink_metadata(ROOT)?;
     ensure!(
@@ -636,18 +711,22 @@ fn entry() -> Result<()> {
     );
     let db = Db::open()?;
     if matches!(act, Action::Monitor | Action::Refresh { .. })
-        && db.get::<State>("active")?.is_none()
+        && !db.has("active")?
+        && !db.has("head")?
+        && db.generation()? == 0
     {
+        return Ok(());
+    }
+    if matches!(act, Action::Tick) && !db.has("pending")? {
+        let _l = db::lock()?;
+        if !db.has("pending")? {
+            let _ = fs::remove_file(format!("{ROOT}/recover"));
+        }
         return Ok(());
     }
     let language = cli
         .lang
-        .or_else(|| {
-            db.get::<Policy>("policy")
-                .ok()
-                .flatten()
-                .map(|p| p.language)
-        })
+        .or_else(|| db.head().ok().map(|h| h.policy.language))
         .unwrap_or_else(|| "zh".into());
     let health = matches!(act, Action::Health { .. });
     let out = execute(&db, act, &language)?;

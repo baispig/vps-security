@@ -1,36 +1,32 @@
 #!/usr/bin/env bash
-# Bootstraps the static Rust binary. Does not interpret TOML, receipts or firewall rules.
+# Install only an immutable, attested public v3 release. Verify this file first.
 set -euo pipefail
 umask 077
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 repo=baispig/vps-security
-tag=v2.0.0
+tag=v3.0.0
 arch=$(uname -m)
 case "$arch" in x86_64|aarch64) ;; *) echo "AMD64 or ARM64 required" >&2; exit 1;; esac
 file="vps-security-$arch-linux-musl"
-base="https://github.com/$repo/releases/download/$tag"
+test -d /run/systemd/system || { echo 'systemd required' >&2; exit 1; }
+command -v gh >/dev/null || { echo 'GitHub CLI with attestation verification required' >&2;exit 1; }
+test "$(gh api "repos/$repo/releases/tags/$tag" --jq '.immutable and (.draft|not) and (.prerelease|not)')" = true
+commit=$(gh api "repos/$repo/commits/$tag" --jq '.sha')
+[[ $commit =~ ^[a-f0-9]{40}$ ]]
 tmp=$(mktemp -d)
 trap 'rm -f -- "$tmp/$file" "$tmp/SHA256SUMS"; rmdir "$tmp"' EXIT
-if [[ -n "${VPS_LOCAL_BINARY:-}" ]]; then
-  # Local development: only use this mode for your own trusted build.
-  cp -- "$VPS_LOCAL_BINARY" "$tmp/$file"
-else
-  for asset in "$file" SHA256SUMS; do
-    curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
-      --connect-timeout 15 --max-time 180 "$base/$asset" -o "$tmp/$asset"
-  done
-  (cd "$tmp"; grep -E "^[a-f0-9]{64}  $file$" SHA256SUMS | sha256sum --strict -c -)
-  if [[ "${VPS_VERIFY_ATTESTATION:-0}" == 1 ]]; then
-    gh attestation verify "$tmp/$file" --repo "$repo" --source-ref "refs/tags/$tag" \
-      --signer-workflow "$repo/.github/workflows/release.yml"
-  fi
-fi
+gh release download "$tag" --repo "$repo" -p "$file" -p SHA256SUMS --dir "$tmp"
+for asset in "$file" SHA256SUMS; do
+  gh attestation verify "$tmp/$asset" --repo "$repo" --source-ref "refs/tags/$tag" \
+    --source-digest "$commit" --signer-workflow "$repo/.github/workflows/release.yml"
+done
+(cd "$tmp"; grep -E "^[a-f0-9]{64}  $file$" SHA256SUMS | sha256sum --strict -c -)
 chmod 700 "$tmp/$file"
 test "$("$tmp/$file" --version)" = "vps-security ${tag#v}"
 as_root(){
   if [[ $EUID == 0 ]]; then "$@"; else sudo --preserve-env=SSH_CONNECTION "$@"; fi
 }
-test -d /run/systemd/system || { echo 'systemd required' >&2; exit 1; }
-if ! command -v nft >/dev/null && [[ ! -x /usr/sbin/nft ]]; then
+if ! command -v nft >/dev/null; then
   . /etc/os-release
   case "$ID" in
     debian|ubuntu)
@@ -42,8 +38,9 @@ if ! command -v nft >/dev/null && [[ ! -x /usr/sbin/nft ]]; then
   esac
 fi
 as_root "$tmp/$file" install
-if ! as_root /usr/local/sbin/vps-security --json status | grep -q '"configured":true'; then
+state=$(as_root /usr/local/sbin/vps-security --json status)
+if [[ $state == *'"configured":false'* ]]; then
   as_root /usr/local/sbin/vps-security init --safe "$@"
 else
-  echo "Existing policy retained. Run vps-security status to review."
+  echo "Existing v3 policy retained. Check vps-security status."
 fi
