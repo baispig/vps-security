@@ -1,6 +1,6 @@
 # 构建与测试
 
-[返回首页](../README.md) · [开发版说明](releases/v3.1.0.md)
+[返回首页](../README.md) · [版本说明](releases/v3.1.0.md)
 
 ## 构建当前源码
 

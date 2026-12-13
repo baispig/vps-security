@@ -82,9 +82,13 @@ for flag in '--mode invalid' '--ssh-port 65536' '--ssh-port 0' '--mode' '--unkno
 done
 # Test the actual copyable README entry point in a shell without pipefail.
 quick=$(awk '/^\(s=\$\(curl /{ print; exit }' README.md)
-# Match the literal command, including the unexpanded shell variables.
+version=$(awk -F'"' '/^version = /{print $2; exit}' Cargo.toml)
+url="https://github.com/baispig/vps-security/releases/download/v$version/install.sh"
 # shellcheck disable=SC2016
-[[ $quick == '(s=$(curl -qfsSL https://raw.githubusercontent.com/baispig/vps-security/'*'/scripts/install.sh) && bash -c "$s" --)' ]]
+printf -v expected '(s=$(curl -qfsSL %s) && bash -c "$s" --)' "$url"
+[[ $quick == "$expected" ]]
+grep -Fqx "$quick" "docs/releases/v$version.md"
+test "$(grep -Fc "$url" docs/install.md)" -ge 5
 for fault in dns partial ok; do
   code=0
   bash -c "$quick" >"$sandbox/trace" || code=$?

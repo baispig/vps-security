@@ -6,15 +6,17 @@
 
 适用于 Debian、Ubuntu、openSUSE 的 AMD64 和 ARM64 主机。需要 Bash、curl、systemd 和 root 或 sudo 权限。安装器会按需安装 nftables，无需登录 GitHub。
 
-**先保留当前 SSH 窗口。** 普通主机复制下面一行安装 [v3.0.0 正式版](https://github.com/baispig/vps-security/releases/tag/v3.0.0)。规则会立即试运行。
+**先保留当前 SSH 窗口。** 复制下面一行安装 [v3.1.0 正式版](https://github.com/baispig/vps-security/releases/tag/v3.1.0)。新主机立即试运行，已安装官方 v3.0.0 的主机会保留策略并升级。
 
 ```bash
-(s=$(curl -qfsSL https://raw.githubusercontent.com/baispig/vps-security/cf6bbcf24b638ecdbecc4402a217ae145081e5db/scripts/install.sh) && bash -c "$s" --)
+(s=$(curl -qfsSL https://github.com/baispig/vps-security/releases/download/v3.1.0/install.sh) && bash -c "$s" --)
 ```
 
 如果你的正常用户或监控来自 Oracle 云，建议先用[只观察模式](docs/install.md#只观察)。[Docker / Podman](docs/install.md#容器主机) 和[离线安装](docs/install.md#离线安装)有各自的命令。
 
 ## 2. 确认防护生效
+
+已有策略的主机按安装器提示核对结果即可。首次安装请完成以下步骤。
 
 1. 在 **120 秒内**新建一个独立的 SSH 连接，保留原窗口。
 2. 将安装器打印的整行 `confirm … && … health` 复制到新窗口执行。确认码已填好。
@@ -36,6 +38,8 @@ sudo vps-security menu
 | 修改永久黑白名单 | **17** 编辑名单 |
 | 查看今天的防护统计 | **4** 今日报告 |
 | 调整防护等级 | **16** 选择等级 |
+| 选择主机或容器、切换观察模式 | **25** 防护范围 · **27** 观察与拦截 |
+| 检查更新或回退程序 | **28** 检查更新 · **29** 回退程序 |
 
 ## 遇到问题
 
@@ -43,4 +47,4 @@ sudo vps-security menu
 
 [新版菜单实测画面](docs/operations.md#菜单实测画面) · [完整操作指南](docs/operations.md) · [策略与加固](docs/policy.md) · [状态和日志](docs/reference.md) · [构建与测试](docs/development.md)
 
-当前源码为 [v3.1.0 开发版](docs/releases/v3.1.0.md)。上面的正式版安装命令仍使用已发布的 v3.0.0。
+[v3.1.0 更新说明](docs/releases/v3.1.0.md) · [正式发布文件](https://github.com/baispig/vps-security/releases/tag/v3.1.0)
