@@ -3,6 +3,7 @@
 set -euo pipefail
 [[ $EUID != 0 ]] || { echo "Run as an ordinary user"; exit 1; }
 bin=$(realpath "$1")
+menu_script=$(realpath "$(dirname "$0")/menu_ssh.py")
 runtime_script=$(realpath "$(dirname "$0")/runtime.sh")
 installer=$(realpath "$(dirname "$0")/../scripts/install.sh")
 distro=$2
@@ -91,6 +92,7 @@ wait_boot(){
 wait_boot ""
 previous=$id
 guest 'cat >vps && chmod 700 vps' < "$bin"
+if [[ $distro == ubuntu ]];then guest 'cat >menu_ssh.py' < "$menu_script";fi
 
 # Bind the installer fixture to this build. The guest must validate its local copy.
 hash=$(sha256sum < "$bin")
@@ -125,6 +127,7 @@ bash installer --binary ./vps --offline >pending
 sed -nE 's/.* confirm ([0-9a-f]{12}) .*/\1/p' pending >code
 [[ -s code ]]
 if v confirm "$(cat code)";then exit 1;fi
+if [[ -f menu_ssh.py ]];then sudo --preserve-env=SSH_CONNECTION python3 menu_ssh.py reject;fi
 bash installer >repeat
 grep -q " confirm $(cat code) " repeat
 GUEST
@@ -132,7 +135,11 @@ guest "bash -se -- $ram" <<'GUEST'
 set -euo pipefail
 v(){ sudo --preserve-env=SSH_CONNECTION /usr/local/sbin/vps-security --json "$@"; }
 if v confirm invalid;then exit 1;fi
-v confirm "$(cat code)"
+if [[ -f menu_ssh.py ]];then
+  sudo --preserve-env=SSH_CONNECTION python3 menu_ssh.py confirm
+else
+  v confirm "$(cat code)"
+fi
 v health
 pid=$(sudo systemctl show -p MainPID vps-security-journal.service)
 bash installer --mode docker --observe >repeat
@@ -142,7 +149,11 @@ test "$pid" = "$(sudo systemctl show -p MainPID vps-security-journal.service)"
 v status |grep '"mode":"host"' |grep '"generation":1'
 v list allow add 192.0.2.29,192.0.2.30 | grep '"pending":false'
 v list block add 198.51.100.22 198.51.100.23 | grep '"pending":true'
-v cancel
+if [[ -f menu_ssh.py ]];then
+  sudo --preserve-env=SSH_CONNECTION python3 menu_ssh.py cancel
+else
+  v cancel
+fi
 v check 198.51.100.23 | grep '"decision":"no-match"'
 if [[ $1 == 512 ]];then
   # A real disk, 99,998 candidate addresses plus the two confirmed allow entries.
@@ -171,6 +182,16 @@ v status |grep rolled_back |grep '"pending_until":null'
 v service |grep '"services":\[\]'
 v health |grep '"ok":true'
 echo "PASS real SSH timeout after recovery worker restart"
+v list block add 192.0.2.77 --entry host/tcp/22 --safe |grep '"pending":true'
+GUEST
+guest 'bash -se' <<'GUEST'
+set -euo pipefail
+v(){ sudo --preserve-env=SSH_CONNECTION /usr/local/sbin/vps-security --json "$@"; }
+if [[ -f menu_ssh.py ]];then
+  sudo --preserve-env=SSH_CONNECTION python3 menu_ssh.py confirm
+else
+  v confirm "$(v status | sed -nE 's/.*"confirmation_code":"([0-9a-f]{12})".*/\1/p')"
+fi
 v ban 192.0.2.88 --for 30m
 v list block add 192.0.2.22 --safe |grep '"pending":true'
 GUEST
@@ -184,6 +205,9 @@ sudo systemctl show -p Result -p ExecMainStatus -p ExecMainStartTimestamp vps-se
 v status | grep 'rolled_back' | grep '"pending_until":null'
 v health
 v bans | grep '192.0.2.88'
+v check 192.0.2.77 --port 22 | grep '"reason":"service-block"'
+v check 192.0.2.77 --port 443 | grep '"decision":"no-match"'
+echo "PASS permanent SSH-only block survived guest reboot"
 sudo systemctl start vps-security-monitor
 /usr/local/sbin/vps-security --json status | grep '"expired":false'
 GUEST

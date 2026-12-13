@@ -141,6 +141,13 @@ for family in 4 6; do
   v trust "$src" --revoke
   nft "delete element inet vps_guard4 auto$family { $src }"
   echo "PASS IPv$family established stream, SSH-only ban and temporary trust"
+  v list block add "$src" --entry host/tcp/8080
+  probe drop "$dst" 8080
+  probe pass "$dst" 443
+  v list block del "$src" --entry host/tcp/8080
+  probe pass "$dst" 8080
+  v service host/tcp/8080 --remove --commit
+  echo "PASS IPv$family persistent SSH block leaves HTTPS reachable"
   v ban "$src" --for 5s
   for port in 8080 443; do probe drop "$dst" "$port"; done
   sleep 4

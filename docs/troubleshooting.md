@@ -12,13 +12,17 @@
 ssh -o ControlMaster=no -o ControlPath=none user@host
 ```
 
-在新连接粘贴安装器给出的确认命令，随后运行 `sudo vps-security health`。重复运行相同安装器可重新显示待确认信息，不会延长期限。若提示恢复服务不可用，检查 `vps-security-recovery.path` 和 `vps-security-recovery.service` 的日志。
+在新连接粘贴安装器给出的确认命令，或在新连接打开菜单，输入 `C` 并核对变更。随后运行 `sudo vps-security health`。重复运行相同安装器可重新显示待确认信息，不会延长期限。若提示恢复服务不可用，检查 `vps-security-recovery.path` 和 `vps-security-recovery.service` 的日志。
 
 ## 显示已安装，防护未启用
 
 1. 确认系统时间、DNS、HTTPS 出站和 CA。查看 `sudo vps-security --json status` 的 `source_errors`、`retry`、`prefetched` 字段。
-2. 首装缺少必要来源时可以后台预取。即使预取成功，也需要重跑原安装命令并确认。若主动使用了离线模式，从菜单 26 预览启用默认来源。
+2. 首装缺少必要来源时可以后台预取。即使预取成功，也需要重跑原安装命令并确认。若主动使用了离线模式，从菜单 18 预览启用默认来源。
 3. 运行中部分来源失败时用 `sudo vps-security health` 查看来源和缓存年龄。DROP 同一地址族至少间隔一小时。全部失败时保留已加载的规则。覆盖变化需要[单独检查候选](policy.md)。
+
+## SSH 来源被误封
+
+从仍可使用的管理会话或云主机控制台运行 `sudo vps-security menu`，选择 `08` 并输入被封的来源 IP。先核对封禁类型和范围，再解除对应规则，无需等待到期。若是入口级或全局永久黑名单，预览后按提示完成确认。`09` 的临时信任仅跳过 SSH 自动封禁。
 
 ## 解封后仍然被拦截
 

@@ -24,7 +24,7 @@
 (s=$(curl -qfsSL https://github.com/baispig/vps-security/releases/download/v4.0.0/install.sh) && bash -c "$s" -- --observe)
 ```
 
-观察模式记录命中，不执行本工具的丢包动作。查看 `sudo vps-security status`。准备好后从菜单 27 预览并切换到实际拦截。
+观察模式记录命中，不执行本工具的丢包动作。查看 `sudo vps-security status`。准备好后从菜单 15 预览并切换到实际拦截。
 
 ## Docker 或 Podman 主机
 
@@ -54,7 +54,7 @@
 bash install.sh --binary "./vps-security-$(uname -m)-linux-musl" --offline
 ```
 
-`--offline` 仅跳过初始化在线名单。没有 `--binary` 时仍要下载程序。离线安装后可从菜单 26 预览启用默认名单。
+`--offline` 仅跳过初始化在线名单。没有 `--binary` 时仍要下载程序。离线安装后可从菜单 18 预览启用默认名单。
 
 一键方式信任 GitHub 交付的安装脚本及其内置摘要。程序对自身的证明检查不能替代独立核验安装器。希望独立验证的管理员可在可信机器上用已登录的 GitHub CLI 核验来源，把 `SHA` 设为独立核对的发布提交全长摘要，再执行以下命令。普通安装无需 GitHub 账号。
 

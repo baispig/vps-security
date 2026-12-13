@@ -401,6 +401,16 @@ pub fn finish(db: &Db, action: &str, code: Option<&str>) -> Result<Value> {
     }
     let _write = db::lock()?;
     if let Some(p) = db.get::<Pending>("pending")? {
+        // A menu can remain on the review page while another session
+        // finishes this candidate. Never undo its successor by accident.
+        if action == "cancel"
+            && let Some(expected) = code
+        {
+            ensure!(
+                p.confirmation == expected,
+                "pending change has changed; review again"
+            );
+        }
         let expired = Timer::for_change(&p).expired()?;
         if expired || action == "cancel" || action == "boot" {
             undo(db, &p)?;
