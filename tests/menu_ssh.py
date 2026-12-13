@@ -22,7 +22,7 @@ def own_tty():
 
 
 def expect(part):
-    end = time.monotonic()+20
+    end = time.monotonic() + (60 if os.uname().machine == "aarch64" else 20)
     buf = b""
     while part.encode() not in buf:
         assert select.select([master], [], [], max(0, end-time.monotonic()))[0], part

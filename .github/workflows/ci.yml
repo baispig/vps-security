@@ -142,7 +142,7 @@ jobs:
     name: systemd (${{ matrix.distro }}, ${{ matrix.arch }}, ${{ matrix.runtime || matrix.small && '512MiB' || matrix.large && '3GiB' || 'standard' }})
     needs: build
     runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
-    timeout-minutes: 45
+    timeout-minutes: ${{ matrix.arch == 'aarch64' && 60 || 45 }}
     strategy:
       fail-fast: false
       matrix:

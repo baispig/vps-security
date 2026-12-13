@@ -55,6 +55,7 @@ users:
     ssh_authorized_keys:
       - $(cat key.pub)
 ssh_pwauth: false
+ssh_genkeytypes: [ed25519]
 disable_root: true
 package_update: false
 package_upgrade: false
@@ -73,28 +74,44 @@ with open('port2','w') as f:
     print(extra.getsockname()[1],file=f)
 PY
 
-guest(){ ssh -F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$lab/hosts" -o ConnectTimeout=4 -o ServerAliveInterval=4 -o ServerAliveCountMax=2 -o LogLevel=ERROR -i "$lab/key" -p "$(cat "$lab/${listener:-port}")" lab@127.0.0.1 "$@"; }
-accel=(-accel tcg -cpu max)
-if [[ -r /dev/kvm && -w /dev/kvm ]];then accel=(-accel kvm -cpu host);fi
+guest(){ ssh -F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$lab/hosts" -o ConnectTimeout="$connect_timeout" -o ServerAliveInterval=4 -o ServerAliveCountMax=2 -o LogLevel=ERROR -i "$lab/key" -p "$(cat "$lab/${listener:-port}")" lab@127.0.0.1 "$@"; }
 cpus=2 ram=1024
+boot_timeout=720 connect_timeout=5
+accel=(-accel tcg -cpu max)
+if [[ -r /dev/kvm && -w /dev/kvm ]];then
+  accel=(-accel kvm -cpu host)
+elif [[ $arch == aarch64 ]];then
+  # TCG runs without nested KVM on the hosted Arm runner. One emulated
+  # core avoids SMP contention. Leave the 120 s policy deadline untouched.
+  accel=(-accel tcg -cpu cortex-a72)
+  cpus=1 ram=2048
+  boot_timeout=1200 connect_timeout=30
+fi
 if [[ ${VPS_LARGE:-0} == 1 ]]; then ram=3072; fi
 if [[ ${VPS_SMALL:-0} == 1 ]]; then cpus=1 ram=512; fi
 # These guests boot from the verified disk. A PXE option ROM is optional in
 # QEMU packages and is not needed for the two loopback SSH forwards.
+echo "QEMU $arch ${accel[*]} cpus=$cpus ram=${ram}MiB"
 "qemu-system-$arch" "${accel[@]}" "${machine[@]}" -smp "$cpus" -m "$ram" -display none -monitor none \
   -serial file:console.log -device virtio-net-pci,netdev=ssh,romfile= \
   -netdev "user,id=ssh,hostfwd=tcp:127.0.0.1:$(cat port)-:22,hostfwd=tcp:127.0.0.1:$(cat port2)-:22442" \
   -drive file=root.img,format=qcow2,if=virtio -drive file=seed.img,format=raw,if=virtio,readonly=on &
 vm=$!
 wait_boot(){
-  for _ in {1..120}; do
+  local start=$SECONDS next=$((SECONDS+60))
+  while (( SECONDS - start < boot_timeout )); do
     kill -0 "$vm" || break
     if id=$(guest 'cat /proc/sys/kernel/random/boot_id' 2>/dev/null) && [[ -n "$id" && "$id" != "$1" ]];then
+      echo "Guest ready after $((SECONDS-start))s"
       return
     fi
-    sleep 2
+    if (( SECONDS >= next ));then
+      echo "Waiting for guest SSH ($((SECONDS-start))s)"
+      next=$((SECONDS+60))
+    fi
+    sleep 3
   done
-  tail -35 console.log
+  tail -60 console.log
   exit 1
 }
 wait_boot ""
