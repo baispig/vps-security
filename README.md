@@ -2,11 +2,11 @@
 
 给单台 Linux VPS 用的防护工具。一个 Rust 程序管理 nftables、SSH 防护、在线名单和主机审计。无需管理账号或 Web 端口。
 
-**v5 开发分支，仅供全新部署。** 使用 schema 5、独立状态目录和独立规则表。不会导入旧版策略、令牌或历史记录。发现同名服务或不明程序会停止。测试当前分支请看[构建与验收](docs/development.md)。
+**v5.0.0 仅支持全新部署。** 使用 schema 5、独立状态目录和独立规则表。不会导入旧版策略、令牌或历史记录。发现同名服务或不明程序会停止。从源码构建请看[构建与验收](docs/development.md)。
 
 ## 一键安装
 
-**以下命令在 [v5.0.0 的正式附件](https://github.com/baispig/vps-security/releases/tag/v5.0.0) 发布后可用。** 在使用 systemd 的 Linux 主机上打开 Bash，准备好 curl、系统 CA 和 sudo 或 root 权限。**保留当前 SSH 窗口**，并确认自己能打开第二条独立连接。
+**下方命令固定安装 [v5.0.0 正式版](https://github.com/baispig/vps-security/releases/tag/v5.0.0)。** 在使用 systemd 的 Linux 主机上打开 Bash，准备好 curl、系统 CA 和 sudo 或 root 权限。**保留当前 SSH 窗口**，并确认自己能打开第二条独立连接。
 
 ```bash
 (s=$(curl -qfsSL https://github.com/baispig/vps-security/releases/download/v5.0.0/install.sh) && bash -c "$s" --)
