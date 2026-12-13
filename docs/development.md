@@ -84,6 +84,8 @@ sudo env VPS_RULES=1000000 VPS_BENCH=1 VPS_MIXED=1 bash tests/regression.sh "$ap
 
 整机需要普通用户、QEMU、cloud-localds、SSH、curl 和网络。可传入第三个参数作为预先校验过的本地 qcow2 镜像绝对路径。只在临时客机里写系统、重启和卸载。
 
+CI 的 ARM64 构建和容器测试使用原生 ARM64 运行器。整机测试在 AMD64 运行器上通过 QEMU TCG 启动 ARM64 Ubuntu，核对客机架构后再运行安装和恢复测试。本地跨架构复测时，安装 qemu-system-arm 和 qemu-efi-aarch64，设置 `VPS_GUEST_ARCH=aarch64` 并传入对应的 ARM64 二进制和镜像。
+
 ```bash
 VPS_SMALL=1 bash tests/boot.sh "$app" ubuntu
 VPS_LARGE=1 bash tests/boot.sh "$app" ubuntu

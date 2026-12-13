@@ -141,7 +141,7 @@ jobs:
   systemd:
     name: systemd (${{ matrix.distro }}, ${{ matrix.arch }}, ${{ matrix.runtime || matrix.small && '512MiB' || matrix.large && '3GiB' || 'standard' }})
     needs: build
-    runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: ${{ matrix.arch == 'aarch64' && 60 || 45 }}
     strategy:
       fail-fast: false
@@ -171,13 +171,12 @@ jobs:
           DISTRO: ${{ matrix.distro }}
         run: |
           sudo apt-get -qq update
-          test "$(uname -m)" = "$ARCH"
           packages=(qemu-system-x86)
           if [[ $ARCH == aarch64 ]]; then packages=(qemu-system-arm qemu-efi-aarch64); fi
           sudo apt-get install -y -qq --no-install-recommends "${packages[@]}" qemu-utils cloud-image-utils genisoimage
           binary=dist/vps-security-$ARCH-linux-musl
-          if [[ -c /dev/kvm ]]; then
+          if [[ $ARCH == "$(uname -m)" && -c /dev/kvm ]]; then
             sudo env VPS_RUNTIME="$VPS_RUNTIME" VPS_SMALL="$VPS_SMALL" VPS_LARGE="$VPS_LARGE" setpriv --reuid="$(id -u)" --regid="$(id -g)" --groups="$(stat -c %g /dev/kvm)" --no-new-privs bash tests/boot.sh "$binary" "$DISTRO"
           else
-            bash tests/boot.sh "$binary" "$DISTRO"
+            VPS_GUEST_ARCH="$ARCH" bash tests/boot.sh "$binary" "$DISTRO"
           fi

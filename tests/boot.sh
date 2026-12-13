@@ -7,7 +7,7 @@ menu_script=$(realpath "$(dirname "$0")/menu_ssh.py")
 runtime_script=$(realpath "$(dirname "$0")/runtime.sh")
 installer=$(realpath "$(dirname "$0")/../scripts/install.sh")
 distro=$2
-arch=$(uname -m)
+arch=${VPS_GUEST_ARCH:-$(uname -m)}
 case "$arch" in
  x86_64) machine=(-machine q35); suffix=amd64 ;;
  aarch64) machine=(-machine virt -bios /usr/share/qemu-efi-aarch64/QEMU_EFI.fd); suffix=arm64; [[ "$distro" == ubuntu ]] ;;
@@ -18,13 +18,15 @@ lab=$(mktemp -d)
 cd "$lab"
 cleanup(){
   if [[ $? != 0 && -n ${vm:-} ]];then
-    guest 'sudo journalctl -b -u vps-security-boot.service -u nftables.service -u firewalld.service --no-pager |tail -40; sudo systemctl --failed --no-pager; sudo nft list tables' || true
+    tail -15 console.log || true
+    guest 'sudo journalctl -b -u ssh.service -u sshd.service -u vps-security-boot.service -u nftables.service -u firewalld.service --no-pager |tail -40; sudo systemctl --failed --no-pager; sudo nft list tables' || true
   fi
   if [[ -n ${vm:-} ]]; then kill "$vm" 2>/dev/null || true;wait "$vm" || true;fi
   rm -f -- key key.pub hosts hosts.old user-data meta-data port port2 sums root.img seed.img console.log base.img
   rmdir "$lab"
 }
 trap cleanup EXIT
+trap 'echo "Guest test failed at line $LINENO (exit $?)" >&2' ERR
 umask 077
 if [[ -z $local_image ]];then
 case "$distro" in
@@ -74,18 +76,18 @@ with open('port2','w') as f:
     print(extra.getsockname()[1],file=f)
 PY
 
-guest(){ ssh -F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$lab/hosts" -o ConnectTimeout="$connect_timeout" -o ServerAliveInterval=4 -o ServerAliveCountMax=2 -o LogLevel=ERROR -i "$lab/key" -p "$(cat "$lab/${listener:-port}")" lab@127.0.0.1 "$@"; }
+guest(){ ssh -F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$lab/hosts" -o ConnectTimeout="$connect_timeout" -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o KexAlgorithms=curve25519-sha256 -o LogLevel=INFO -i "$lab/key" -p "$(cat "$lab/${listener:-port}")" lab@127.0.0.1 "$@"; }
 cpus=2 ram=1024
 boot_timeout=720 connect_timeout=5
 accel=(-accel tcg -cpu max)
-if [[ -r /dev/kvm && -w /dev/kvm ]];then
+if [[ $arch == "$(uname -m)" && -r /dev/kvm && -w /dev/kvm ]];then
   accel=(-accel kvm -cpu host)
 elif [[ $arch == aarch64 ]];then
-  # TCG runs without nested KVM on the hosted Arm runner. One emulated
+  # Use TCG when the host cannot accelerate this guest. One emulated
   # core avoids SMP contention. Leave the 120 s policy deadline untouched.
   accel=(-accel tcg -cpu cortex-a72)
   cpus=1 ram=2048
-  boot_timeout=1200 connect_timeout=30
+  boot_timeout=1200 connect_timeout=45
 fi
 if [[ ${VPS_LARGE:-0} == 1 ]]; then ram=3072; fi
 if [[ ${VPS_SMALL:-0} == 1 ]]; then cpus=1 ram=512; fi
@@ -128,8 +130,10 @@ version=$(guest './vps --version')
 # Local binaries have no release signature. Exercise the fail-closed path
 # first, then stub only that call in the disposable offline test installer.
 sed -e "s/^commit=.*/commit=1111111111111111111111111111111111111111/" -e "s/^tag=.*/tag=v${version#* }/" -e "s/^sha_$arch=.*/sha_$arch=${hash%% *}/" "$installer" | guest 'cat >installer'
-guest 'bash -se' <<'GUEST'
+guest "bash -se -- $arch" <<'GUEST'
 set -euo pipefail
+echo "Guest architecture $(uname -m)"
+test "$(uname -m)" = "$1"
 source /etc/os-release
 echo "$PRETTY_NAME"
 sudo cloud-init status --wait || [[ $? == 2 ]]
