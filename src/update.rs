@@ -14,11 +14,11 @@ const BIN: &str = "/usr/local/sbin/vps-security";
 
 fn version(tag: &str) -> Result<(u32, u32)> {
     let (minor, patch) = tag
-        .strip_prefix("v4.")
+        .strip_prefix("v5.")
         .and_then(|s| s.split_once('.'))
-        .context("请指定 v4.x.y 正式版本")?;
+        .context("请指定 v5.x.y 正式版本")?;
     let v = (minor.parse()?, patch.parse()?);
-    ensure!(tag == format!("v4.{}.{}", v.0, v.1), "invalid release tag");
+    ensure!(tag == format!("v5.{}.{}", v.0, v.1), "invalid release tag");
     Ok(v)
 }
 fn hex(s: &str, len: usize) -> bool {
@@ -162,7 +162,7 @@ fn select<'a>(releases: &'a Value, requested: Option<&str>) -> Result<&'a Value>
             Some((version(tag).ok()?, r))
         })
         .max_by_key(|(v, _)| *v)
-        .context("没有可用的 v4 正式版")?
+        .context("没有可用的 v5 正式版")?
         .1;
     ensure!(best["immutable"] == true, "发布尚未锁定，已停止升级");
     Ok(best)
@@ -243,21 +243,21 @@ mod tests {
         assert!(
             verify(
                 &json!({}),
-                "v4.0.0",
+                "v5.0.0",
                 &"a".repeat(40),
                 "app",
                 &"b".repeat(64)
             )
             .is_err()
         );
-        assert!(version("v4.0.0-rc.1").is_err());
-        assert!(version("v4.01.0").is_err());
+        assert!(version("v5.0.0-rc.1").is_err());
+        assert!(version("v5.01.0").is_err());
     }
     #[test]
     fn stable_only() {
-        let mut r = json!([{"tag_name":"v4.10.0","draft":false,"prerelease":false,"immutable":true},{"tag_name":"v4.9.0","draft":false,"prerelease":false,"immutable":true},{"tag_name":"v4.11.0","draft":false,"prerelease":true,"immutable":true},{"tag_name":"v5.0.0","draft":false,"prerelease":false,"immutable":true}]);
-        assert_eq!(select(&r, None).unwrap()["tag_name"], "v4.10.0");
-        assert!(select(&r, Some("v4.11.0")).is_err());
+        let mut r = json!([{"tag_name":"v5.10.0","draft":false,"prerelease":false,"immutable":true},{"tag_name":"v5.9.0","draft":false,"prerelease":false,"immutable":true},{"tag_name":"v5.11.0","draft":false,"prerelease":true,"immutable":true},{"tag_name":"v6.0.0","draft":false,"prerelease":false,"immutable":true}]);
+        assert_eq!(select(&r, None).unwrap()["tag_name"], "v5.10.0");
+        assert!(select(&r, Some("v5.11.0")).is_err());
         r[0]["immutable"] = json!(false);
         assert!(select(&r, None).is_err());
     }

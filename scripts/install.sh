@@ -5,7 +5,7 @@ set -euo pipefail
 umask 077
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 repo=baispig/vps-security
-tag=v4.0.0
+tag=v5.0.0
 commit=UNSET
 proof=UNSET
 sha_x86_64=UNSET
@@ -60,7 +60,7 @@ platform() {
     aarch64) expected=$sha_aarch64 ;;
     *) die "架构 $arch 暂不支持，请使用 AMD64 或 ARM64。" ;;
   esac
-  [[ $expected =~ ^[0-9a-f]{64}$ && $commit =~ ^[0-9a-f]{40}$ && $tag =~ ^v4\.[0-9]+\.[0-9]+(-rc\.[1-9][0-9]*)?$ ]] ||
+  [[ $expected =~ ^[0-9a-f]{64}$ && $commit =~ ^[0-9a-f]{40}$ && $tag =~ ^v5\.[0-9]+\.[0-9]+(-rc\.[1-9][0-9]*)?$ ]] ||
     die '这是未生成的安装模板。请使用正式发布的 install.sh。'
   file="vps-security-$arch-linux-musl"
   for tool in sha256sum systemctl mktemp; do

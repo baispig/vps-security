@@ -3,6 +3,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Pending {
     pub next: State,
+    pub feed_delta: Value,
+    pub ssh_auth: Option<ssh_auth::Plan>,
     pub ssh_move: Option<ssh_port::Move>,
     pub deadline: i64,
     pub tick: u64,
@@ -193,10 +195,14 @@ pub fn preview(old: Option<&State>, candidate: &State) -> Result<Value> {
     )
 }
 pub fn stage(db: &Db, next: State, base: u64, background: bool, safe: bool) -> Result<Value> {
-    stage_inner(db, next, base, background, safe, None)
+    stage_inner(db, next, base, background, safe, None, None)
 }
 pub fn stage_ssh(db: &Db, next: State, base: u64, plan: ssh_port::Move) -> Result<Value> {
-    stage_inner(db, next, base, false, true, Some(plan))
+    stage_inner(db, next, base, false, true, Some(plan), None)
+}
+pub fn stage_auth(db: &Db, old: State, plan: ssh_auth::Plan) -> Result<Value> {
+    let base = old.generation;
+    stage_inner(db, old, base, false, true, None, Some(plan))
 }
 fn stage_inner(
     db: &Db,
@@ -205,6 +211,7 @@ fn stage_inner(
     background: bool,
     safe: bool,
     ssh_move: Option<ssh_port::Move>,
+    ssh_auth: Option<ssh_auth::Plan>,
 ) -> Result<Value> {
     next.valid()?;
     let _write = db::lock()?;
@@ -224,7 +231,11 @@ fn stage_inner(
             db.index_matches(prior)?,
             "active index broken, run health --repair"
         );
-        if prior.policy == next.policy && prior.stale == next.stale && prior.feeds == next.feeds {
+        if ssh_auth.is_none()
+            && prior.policy == next.policy
+            && prior.stale == next.stale
+            && prior.feeds == next.feeds
+        {
             ensure!(
                 matches!(firewall::status(prior)?, "enforce" | "observe"),
                 "drift, check health"
@@ -233,7 +244,10 @@ fn stage_inner(
         }
     }
     let live = firewall::exists()?;
-    ensure!(ssh_move.is_none() || live, "check health before moving SSH");
+    ensure!(
+        (ssh_auth.is_none() && ssh_move.is_none()) || live,
+        "check health before moving SSH"
+    );
     let point = old
         .as_ref()
         .filter(|_| live)
@@ -280,10 +294,13 @@ fn stage_inner(
             "policy blocks this SSH client"
         )
     }
-    let incremental = old
-        .as_ref()
-        .is_some_and(|s| update_only(&s.policy, &next.policy))
-        && live;
+    let incremental = old.as_ref().is_some_and(|s| {
+        update_only(&s.policy, &next.policy)
+            && (point.is_some()
+                || ssh_auth.is_some()
+                || (s.partitions.is_empty()
+                    && next.policy.block.len() + next.policy.allow.len() <= firewall::PART / 2))
+    }) && live;
     if live {
         crate::monitor::sample(db)?;
     }
@@ -295,7 +312,9 @@ fn stage_inner(
     }
     next.generation = base + 1;
     let mut pending = Pending {
+        feed_delta: intel::deltas(old.as_ref(), &next),
         ssh_move,
+        ssh_auth,
         digest: next.digest(base)?,
         confirmation: fs::read_to_string("/proc/sys/kernel/random/uuid")?
             .chars()
@@ -316,8 +335,11 @@ fn stage_inner(
     atomic(&format!("{ROOT}/recover"), b"pending", 0o600)?;
     record(db, &pending)?;
     let applied = (|| -> Result<()> {
-        if let Some((name, ip, add)) = point {
-            netlink::static_point(name, ip, add)?;
+        if let Some(plan) = &pending.ssh_auth {
+            plan.stage()?
+        } else if let Some((name, ip, add)) = point {
+            pending.next.partitions = old.as_ref().context("base")?.partitions.clone();
+            netlink::static_point(&pending.next, name, ip, add)?;
             pending.next.kernel = old.as_ref().context("base")?.kernel.clone();
         } else if incremental {
             firewall::patch(old.as_ref().context("missing base")?, &mut pending.next)?;
@@ -350,7 +372,7 @@ fn stage_inner(
         return Err(e);
     }
     Ok(
-        json!({"ssh_move":pending.ssh_move,"confirmation_code":if wait{Some(&pending.confirmation)}else{None},"policy_digest":pending.digest,"generation":pending.next.generation,"pending":wait,"until":if wait{Some(pending.deadline)}else{None},
+        json!({"ssh_auth":pending.ssh_auth.as_ref().map(|a|a.changes()),"ssh_move":pending.ssh_move,"confirmation_code":if wait{Some(&pending.confirmation)}else{None},"policy_digest":pending.digest,"generation":pending.next.generation,"pending":wait,"until":if wait{Some(pending.deadline)}else{None},
  "cached_sources":pending.next.stale,"next":if wait{"Open a NEW SSH connection, run vps-security confirm <confirmation_code> within 120s / 请新开 SSH 连接并确认"}else{"committed"}}),
     )
 }
@@ -378,6 +400,10 @@ fn commit(db: &Db, p: &Pending, acknowledged: bool) -> Result<()> {
         host::transition(&before, &next)?;
     }
     // Nothing after save may turn an acknowledged commit into an ambiguous failure.
+    if let Some(plan) = &p.ssh_auth {
+        db.set("auth-intent", &plan.before)?;
+    }
+    db.set("delta-intent", &p.feed_delta)?;
     db.save(&p.next, p.archive, p.replace_allow)?;
     let _ = fs::remove_file(format!("{ROOT}/recover"));
     if !p.next.stale.is_empty() {
@@ -386,6 +412,11 @@ fn commit(db: &Db, p: &Pending, acknowledged: bool) -> Result<()> {
     Ok(())
 }
 fn undo(db: &Db, p: &Pending) -> Result<()> {
+    db.del("delta-intent")?;
+    if let Some(plan) = &p.ssh_auth {
+        plan.undo(p.boot != boot()?)?;
+        db.del("auth-intent")?;
+    }
     if let Some(plan) = &p.ssh_move {
         plan.undo(p.boot != boot()?)
             .context("SSH port rollback incomplete")?;
@@ -414,6 +445,13 @@ fn undo(db: &Db, p: &Pending) -> Result<()> {
         db.del("sysctl-intent")?;
         db.del("pending-clock")?;
         db.del("pending")?;
+        incidents::emit(
+            db,
+            2,
+            "rollback",
+            &p.next.generation.to_string(),
+            "变更已撤销，恢复上次确认状态",
+        )?;
         db.set("receipt", &(p.next.generation, "rolled_back", now()))
     })?;
     let _ = fs::remove_file(format!("{ROOT}/recover"));
@@ -457,6 +495,9 @@ pub fn finish(db: &Db, action: &str, code: Option<&str>) -> Result<Value> {
             }
             if let Some(plan) = &p.ssh_move {
                 plan.check_login()?;
+            }
+            if let Some(plan) = &p.ssh_auth {
+                plan.confirm()?;
             }
             let result = (|| -> Result<()> {
                 if let Some(plan) = &p.ssh_move {
@@ -559,9 +600,7 @@ fn inspect(db: &Db, repair: bool, automatic: bool) -> Result<Value> {
         issues.push("来源更新有异常，请查看下次重试时间".to_owned())
     }
     let index = db.index_matches(&s).unwrap_or(false);
-    let mirror = db
-        .mirror_data()
-        .is_ok_and(|data| serde_json::to_vec(&s).is_ok_and(|v| v == data));
+    let mirror = db.mirror_matches(&s).unwrap_or(false);
     if !index || !mirror {
         if repair && matches!(status, "enforce" | "observe" | "missing") {
             let _l = db::lock()?;
@@ -569,7 +608,7 @@ fn inspect(db: &Db, repair: bool, automatic: bool) -> Result<Value> {
             ensure!(db.state()?.generation == g, "concurrent switch");
             db.republish(&s)?;
             ensure!(
-                db.index_matches(&s)? && db.mirror_data()? == serde_json::to_vec(&s)?,
+                db.index_matches(&s)? && db.mirror_matches(&s)?,
                 "index recovery failed"
             );
         } else {

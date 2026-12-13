@@ -18,13 +18,13 @@ cd /run
 if [[ ${VPS_BENCH:-0} == 1 ]];then exec python3 "$suite/bench.py";fi
 v(){ "$APP" --json "$@"; }
 reject(){ if "$@"; then echo "Unexpected success: $*"; exit 1;fi; }
-root=/var/lib/vps-security-v4
+root=/var/lib/vps-security-v5
 mkdir -m700 "$root"
 touch "$root/foreign"
 reject v status
 test ! -e "$root/state.db"
 rm "$root/foreign"
-python3 -c "import sqlite3; sqlite3.connect('$root/state.db').execute('PRAGMA user_version=4')"
+python3 -c "import sqlite3; sqlite3.connect('$root/state.db').execute('PRAGMA user_version=5')"
 chmod 600 "$root/state.db"
 sum=$(sha256sum "$root/state.db")
 reject v status
@@ -36,10 +36,10 @@ v refresh --scheduled
 mkdir -m700 "$root/snapshot-1.json"
 reject v init --offline
 v status | grep '"configured":false'
-if nft list tables |grep vps_guard4;then exit 1;fi
+if nft list tables |grep vps_guard5;then exit 1;fi
 rmdir "$root/snapshot-1.json"
 cat >only-drop.toml <<'POLICY'
-schema=4
+schema=5
 base_generation=0
 profile="light"
 asns=[]
@@ -53,7 +53,7 @@ v refresh --scheduled
 # scheduler may only prepare data, never arm a remote policy on its own.
 python3 - <<'PY'
 import hashlib,json,sqlite3,time
-with sqlite3.connect('/var/lib/vps-security-v4/state.db') as db:
+with sqlite3.connect('/var/lib/vps-security-v5/state.db') as db:
     def write(k,v):
         raw=json.dumps(v,separators=(',',':'))
         db.execute("INSERT OR REPLACE INTO kv VALUES(?,?,?)",(k,raw,hashlib.sha256(raw.encode()).hexdigest()))
@@ -69,11 +69,41 @@ with sqlite3.connect('/var/lib/vps-security-v4/state.db') as db:
 PY
 v refresh --scheduled
 v status |grep '"prefetched":true' |grep '"configured":false' |grep '"retry":null'
-if nft list tables |grep vps_guard4;then exit 1;fi
+if nft list tables |grep vps_guard5;then exit 1;fi
 v init --offline
 v health
 v status |grep '"verification":"verified"'
 python3 "$suite/menu.py"
+# v5. Test the actual commands, including rejected actions and read-only exports.
+reject v defense distributed block
+v defense strict --commit
+v defense |grep '"permanent_after":5'
+v defense fast observe --commit
+v defense stable --commit
+v defense |grep '"fast":"observe"' |grep '"permanent_after":null'
+v defense fast block --commit
+v profile light --commit
+v notify high
+v events --open --kind policy --limit 2 --export review.json
+test "$(stat -c %a review.json)" = 600
+event=$(python3 -c 'import json; print(json.load(open("review.json"))["incidents"][0]["id"])')
+reject v events --export review.json
+v events --resolve "$event" |grep resolved
+reject v events --resolve "$event"
+v events --open --id "$event"|grep '"incidents":\[\]'
+reject v audit --record --digest bad
+digest=$(v audit | python3 -c 'import json,sys;print(json.load(sys.stdin)["baseline_digest"])')
+v audit --record --digest "$digest" |grep -o '"baseline_recorded":true'
+v baseline --export local.json
+test "$(stat -c %a local.json)" = 600
+digest=$(sha256sum local.json|cut -d' ' -f1)
+v baseline --verify local.json --sha256 "$digest" |grep -o '"verified":true'
+reject v baseline --verify local.json --sha256 bad
+reject v ssh-access keys --commit --digest invalid
+reject v containers docker --protect --commit --digest invalid
+truncate -s 67108865 oversized.toml
+reject v plan oversized.toml
+echo 'PASS v5 defense, event review, private JSON, reviewed baseline, SSH and container safeguards'
 v check 198.51.100.9 |grep '"decision":"no-match"'
 v scope docker --ports 8080,8443 --commit
 v check 198.51.100.9 --dnat --port 443 |grep outside-scope
@@ -95,7 +125,7 @@ grep AS31898 online-preview
 sum=$(python3 -c 'import json; print(json.load(open("online-preview"))["policy_digest"])')
 python3 - <<'PY'
 import sqlite3,json,hashlib
-with sqlite3.connect('/var/lib/vps-security-v4/state.db') as db:
+with sqlite3.connect('/var/lib/vps-security-v5/state.db') as db:
     obj=json.loads(db.execute("SELECT val FROM kv WHERE key='feed-AS31898'").fetchone()[0])
     obj['nets']=['11.12.14.0/24']
     raw=json.dumps(obj,separators=(',',':'))
@@ -128,7 +158,7 @@ cmp before after
 v trust 192.0.2.5 --for 15m
 python3 - <<'PY'
 import sqlite3,time
-with sqlite3.connect("/var/lib/vps-security-v4/state.db") as db:
+with sqlite3.connect("/var/lib/vps-security-v5/state.db") as db:
     db.execute("UPDATE bans SET until=? WHERE kind='trust'",(int(time.time())+100,))
 PY
 reject v health
@@ -137,7 +167,7 @@ v health --repair | grep '"ok":true'
 v health
 python3 - <<'PY'
 import sqlite3
-with sqlite3.connect("/var/lib/vps-security-v4/state.db") as db:
+with sqlite3.connect("/var/lib/vps-security-v5/state.db") as db:
     db.execute("DELETE FROM kv WHERE key='head'")
 PY
 reject v health
@@ -146,17 +176,17 @@ reject v ban 192.0.2.11 --for 2h
 v ban 192.0.2.9 --for 2h
 v unban 192.0.2.9 | grep -F '"matching_block":["192.0.2.0/24"]' | grep '"policy_action":"block"'
 v health
-nft flush set inet vps_guard4 block4
+nft flush set inet vps_guard5 block4
 reject v health --repair
 v status |grep '"verification":"fault"'
 v check 192.0.2.9 |grep '"verified":false'
 echo "PASS recovery slots, stale revisions, policy checks, drift, TTL, index recovery and history"
 # A marker with the right name in a foreign table cannot authorize mutations.
-nft delete chain inet vps_guard4 managed_by_vps_security
+nft delete chain inet vps_guard5 managed_by_vps_security
 nft add table inet foreign_table
 nft add chain inet foreign_table managed_by_vps_security
 v status | grep '"firewall":"conflict"'
 reject v health --repair
 reject v ban 192.0.2.89 --for 1h
-if nft list set inet vps_guard4 manual4 | grep -Fq 192.0.2.89; then exit 1; fi
+if nft list set inet vps_guard5 manual4 | grep -Fq 192.0.2.89; then exit 1; fi
 echo 'PASS ownership marker scoped to the correct table'

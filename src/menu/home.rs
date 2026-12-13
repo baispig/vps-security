@@ -105,7 +105,13 @@ fn address_input(s: &str) -> bool {
 }
 impl Layout {
     fn new(nav: &Nav, width: usize, height: usize) -> Self {
-        let cols = (width / 24).clamp(1, 3);
+        let cols = if width >= 80 {
+            4
+        } else if width >= 48 {
+            2
+        } else {
+            1
+        };
         let raw = nav.query.trim().trim_start_matches('/').trim();
         let filter = !raw.is_empty()
             && !address_input(raw)
@@ -185,7 +191,12 @@ impl Console<'_> {
         } else {
             format!("{brand}   {}", tr("verification"))
         };
-        let mut lines = vec![title];
+        let high = v["open_24h"][2].as_i64().unwrap_or(0) + v["open_24h"][3].as_i64().unwrap_or(0);
+        let mut lines = vec![if !compact {
+            format!("{title}   {} {high}", self.tr("24h 待审高危", "24h High+"))
+        } else {
+            title
+        }];
         if v["configured"] == true {
             let age = v["last_deep_check"]["at"]
                 .as_i64()
@@ -315,19 +326,25 @@ impl Console<'_> {
             .into()
         } else if let Some(t) = v["retry"]["due"].as_i64() {
             format!(
-                "{}  {}s  ·  16 {}",
+                "{}  {}s  ·  21 {}",
                 strval(&v["retry"]["source"]),
                 (t - now()).max(0),
                 self.tr("查看重试原因", "Retry details")
             )
+        } else if high > 0 {
+            format!(
+                "! {} {high}  ·  05 {}",
+                self.tr("待审高危", "Open high+"),
+                self.tr("查看事件中心", "Open incidents")
+            )
         } else if v["feed_count"] == 0 {
-            self.tr("离线策略 · 18 启用默认来源", "Offline · 18 Enable feeds")
+            self.tr("离线策略 · 24 启用默认来源", "Offline · 24 Enable feeds")
                 .into()
         } else if v["firewall"] == "observe" {
-            self.tr("仅记录命中 · 15 切换为拦截", "Observe only · 15 Enforce")
+            self.tr("仅记录命中 · 20 切换为拦截", "Observe only · 20 Enforce")
                 .into()
         } else if v["mode"] == "host" && detect_mode("auto") != "host" {
-            self.tr("容器转发未覆盖 · 11 查看范围", "11 Check forwarded ports")
+            self.tr("容器转发未覆盖 · 18 查看范围", "18 Check forwarded ports")
                 .into()
         } else {
             self.tr("输入 IP 可直接查询拦截原因", "Enter an IP to diagnose")
@@ -540,8 +557,8 @@ impl Console<'_> {
         } else {
             nav.message = self
                 .tr(
-                    "无匹配 · 输入 01–30、IP 或关键词",
-                    "Try 01–30, an IP or a keyword",
+                    "无匹配 · 输入 01–40、IP 或关键词",
+                    "Try 01–40, an IP or a keyword",
                 )
                 .into();
             nav.query.clear();
@@ -675,15 +692,15 @@ impl Console<'_> {
 #[test]
 fn layout_fits_ssh_sizes() {
     for (width, height, cols, pages) in [
-        (80, 24, 3, 1),
+        (80, 24, 4, 1),
         (48, 24, 2, 2),
-        (40, 24, 1, 3),
-        (40, 16, 1, 6),
+        (40, 24, 1, 4),
+        (40, 16, 1, 8),
     ] {
         let layout = Layout::new(&Nav::default(), width, height);
         assert_eq!((layout.cols, layout.pages), (cols, pages));
         let mut nav = Nav::default();
-        for i in 0..30 {
+        for i in 0..40 {
             layout.step(&mut nav, KeyCode::Down);
             assert_eq!(nav.focus, Some(i));
             assert_eq!(nav.page, i / layout.per_page);

@@ -44,9 +44,9 @@ v health
 v history | grep revision
 if v ban 127.0.0.1 --for 1h; then exit 1; fi
 if v list allow add 0.0.0.0/0; then exit 1; fi
-nft delete table inet vps_guard4
+nft delete table inet vps_guard5
 v health --repair | grep '"ok":true'
-nft flush chain inet vps_guard4 sources
+nft flush chain inet vps_guard5 sources
 if v health --repair; then exit 1; fi
 nft list table inet other_application
 echo "PASS $PRETTY_NAME"

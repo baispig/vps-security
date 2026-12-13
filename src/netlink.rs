@@ -39,10 +39,10 @@ fn batch(b: &Ban, exists: bool) -> Result<Vec<u8>> {
         if (!insert && !exists) || (insert && b.until <= now()) {
             continue;
         }
-        let mut a = attr(1, b"vps_guard4\0");
+        let mut a = attr(1, b"vps_guard5\0");
         a.extend(attr(2, format!("{set}\0").as_bytes()));
         let mut item = attr(0x8001, &attr(1, &ip));
-        if insert {
+        if insert && !b.permanent() {
             let ms = ((b.until - now()).clamp(1, 2592000) * 1000) as u64;
             item.extend(attr(4, &ms.to_be_bytes()))
         }
@@ -69,14 +69,17 @@ pub fn change(b: &Ban, exists: bool) -> Result<()> {
     };
     transaction(&data, count)
 }
-pub fn static_point(name: &str, ip: IpAddr, add: bool) -> Result<()> {
+pub fn static_point(state: &State, name: &str, ip: IpAddr, add: bool) -> Result<()> {
     ensure!(matches!(name, "block" | "allow"), "invalid static set");
-    let (family, raw) = match ip {
+    let (_, raw) = match ip {
         IpAddr::V4(a) => (4, a.octets().to_vec()),
         IpAddr::V6(a) => (6, a.octets().to_vec()),
     };
     let mut attributes = attr(1, format!("{}\0", firewall::TABLE).as_bytes());
-    attributes.extend(attr(2, format!("{name}ip{family}\0").as_bytes()));
+    attributes.extend(attr(
+        2,
+        format!("{}\0", firewall::point_set(state, name, ip)).as_bytes(),
+    ));
     let key = attr(0x8001, &attr(1, &raw));
     attributes.extend(attr(0x8003, &attr(0x8001, &key)));
     let mut data = msg(16, 1, 1, &[]);
@@ -406,7 +409,7 @@ pub fn managed() -> Result<bool> {
 
 #[test]
 fn exact_ownership_marker() -> Result<()> {
-    let table = attr(1, b"vps_guard4\0");
+    let table = attr(1, b"vps_guard5\0");
     let name = attr(3, b"managed_by_vps_security\0");
     assert!(marker(&[name.clone(), table.clone()].concat())?);
     assert!(!marker(&table)?);

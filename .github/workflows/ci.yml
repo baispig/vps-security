@@ -1,7 +1,7 @@
 name: Rust CI
 on:
   push:
-    branches: [v4, 'v4.*', main]
+    branches: [v5, 'v5.*', main]
   pull_request:
   workflow_dispatch:
   workflow_call:
@@ -26,6 +26,7 @@ jobs:
           for f in tests/*.sh scripts/*.sh; do bash -n "$f"; done
           shellcheck scripts/*.sh tests/installer.sh tests/boot.sh tests/runtime.sh
           bash tests/installer.sh
+          python3 tests/docs.py
           cargo fmt --all --check
           cargo clippy --locked --all-targets -- -D warnings
           cargo test --locked
@@ -37,7 +38,7 @@ jobs:
           testbin=$(cargo test --locked --no-run --message-format=json | jq -r 'select(.profile.test == true and .executable != null and .target.name == "vps-security") | .executable' | head -1)
           sudo env VPS_ISOLATED=yes unshare --net --mount --propagation private bash -ec '
             mount -t tmpfs tmpfs /var/lib
-            mkdir -m 700 /var/lib/vps-security-v4
+            mkdir -m 700 /var/lib/vps-security-v5
             "$1" --ignored --nocapture
           ' kernel "$testbin"
   audit:
@@ -89,12 +90,15 @@ jobs:
           "$file" template
           sudo bash tests/traffic.sh "$file"
           sudo bash tests/regression.sh "$file"
-          sudo env VPS_BENCH=1 bash tests/regression.sh "$file" | tee bench.json
-          sudo env VPS_BENCH=1 VPS_MIXED=1 bash tests/regression.sh "$file" | tee bench-mixed.json
+          sudo env VPS_RULES=1000000 VPS_BENCH=1 bash tests/regression.sh "$file" | tee bench.json
+          sudo env VPS_RULES=1000000 VPS_BENCH=1 VPS_MIXED=1 bash tests/regression.sh "$file" | tee bench-mixed.json
           python3 - <<'PY'
           import json
           for path in ("bench.json","bench-mixed.json"):
               r=json.load(open(path))
+              assert r["rules"] == r["verified_rules"] == 1_000_000
+              assert r["status"]["samples"] == 50 and r["remove"]["samples"] == 8
+              assert r["monitor"]["samples"] == 3 and r["load_child_peak_kib"] > 0
               assert r["concurrent_ban"]["samples"] >= 200
               assert r["monitor_kib"] < 65536
           PY
@@ -145,6 +149,7 @@ jobs:
           - {distro: debian, arch: x86_64}
           - {distro: opensuse, arch: x86_64}
           - {distro: ubuntu, arch: x86_64, small: '1'}
+          - {distro: ubuntu, arch: x86_64, large: '1'}
           - {distro: ubuntu, arch: aarch64}
           - {distro: ubuntu, arch: x86_64, runtime: docker}
           - {distro: ubuntu, arch: x86_64, runtime: podman}
@@ -158,6 +163,7 @@ jobs:
           path: dist
       - name: Test boot recovery via two independent SSH connections in a disposable VM
         env:
+          VPS_LARGE: ${{ matrix.large }}
           VPS_SMALL: ${{ matrix.small }}
           VPS_RUNTIME: ${{ matrix.runtime }}
           ARCH: ${{ matrix.arch }}
@@ -170,7 +176,7 @@ jobs:
           sudo apt-get install -y -qq --no-install-recommends "${packages[@]}" qemu-utils cloud-image-utils genisoimage
           binary=dist/vps-security-$ARCH-linux-musl
           if [[ -c /dev/kvm ]]; then
-            sudo env VPS_RUNTIME="$VPS_RUNTIME" VPS_SMALL="$VPS_SMALL" setpriv --reuid="$(id -u)" --regid="$(id -g)" --groups="$(stat -c %g /dev/kvm)" --no-new-privs bash tests/boot.sh "$binary" "$DISTRO"
+            sudo env VPS_RUNTIME="$VPS_RUNTIME" VPS_SMALL="$VPS_SMALL" VPS_LARGE="$VPS_LARGE" setpriv --reuid="$(id -u)" --regid="$(id -g)" --groups="$(stat -c %g /dev/kvm)" --no-new-privs bash tests/boot.sh "$binary" "$DISTRO"
           else
             bash tests/boot.sh "$binary" "$DISTRO"
           fi

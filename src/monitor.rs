@@ -81,7 +81,7 @@ pub fn telegram(db: &Db, action: &str) -> Result<Value> {
                 "invalid credential format"
             );
             let _l = db::named_lock("notifications")?;
-            fs::create_dir_all("/etc/vps-security-v4")?;
+            fs::create_dir_all("/etc/vps-security-v5")?;
             db.0.execute("DELETE FROM queue", [])?;
             atomic(
                 TOKEN,
@@ -110,7 +110,7 @@ pub fn telegram(db: &Db, action: &str) -> Result<Value> {
         _ => bail!("enable | disable | test | status"),
     }
     Ok(
-        json!({"enabled":Path::new(TOKEN).is_file(),"queued":db.0.query_row("SELECT count(*) FROM queue",[],|r|r.get::<_,i64>(0))?}),
+        json!({"enabled":Path::new(TOKEN).is_file(),"minimum_level":incidents::LEVELS.get(incidents::minimum(db)?.saturating_sub(1) as usize),"queued":db.0.query_row("SELECT count(*) FROM queue",[],|r|r.get::<_,i64>(0))?}),
     )
 }
 pub fn run(db: &Db) -> Result<Value> {
@@ -132,11 +132,18 @@ pub fn run(db: &Db) -> Result<Value> {
         let _l = db::lock()?;
         sample(db)?;
     }
-    if let Some(a) = db.get::<Value>("baseline")? {
-        let changes = host::drift(&a, &host::inventory());
-        if !changes.is_empty() {
-            db.alert("drift", "Host file, listener or account changes detected")?;
+    let ok = health["ok"] == true;
+    if db.get::<bool>("last-health")? != Some(ok) {
+        if !ok {
+            incidents::emit(db, 3, "health", "host", "防护异常，请检查规则与名单")?;
+        } else if db.has("last-health")? {
+            incidents::emit(db, 1, "recovery", "health", "防护核验已恢复")?;
+            db.alert("recovery", "Protection health restored")?;
         }
+        db.set("last-health", &ok)?;
+    }
+    if db.has("active")? {
+        integrity::scan(db)?;
     }
     let yesterday = day(now() - 86400);
     let needs =

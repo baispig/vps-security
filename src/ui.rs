@@ -4,6 +4,56 @@ pub(crate) fn local<'a>(s: &'a str, lang: &str) -> &'a str {
         return s;
     }
     match s {
+        "minimum_level" => "最低通知级别",
+        "incidents" => "安全事件",
+        "source_stats" => "来源状态",
+        "bindings" => "发布端口",
+        "findings" => "风险与建议",
+        "authorized_keys" => "登录公钥",
+        "ssh_auth" => "SSH登录配置",
+        "ssh_allow" => "SSH允许来源",
+        "ssh-allow" => "SSH来源限制",
+        "defense" => "行为防御",
+        "defaults" => "SSH全局设置",
+        "connection" => "当前会话设置",
+        "managed" => "本工具托管",
+        "backup" => "上一次配置",
+        "open_24h" => "24小时未审阅（信息/提醒/高危/紧急）",
+        "watch_sources" => "仅观察的来源",
+        "disabled_drop" => "停用的DROP来源",
+        "fast" => "快速失败",
+        "slow" => "低频失败",
+        "distributed" => "多来源失败",
+        "after_failure" => "失败后成功",
+        "new_login" => "新登录来源",
+        "identity" => "账号与权限",
+        "listener" => "监听变化",
+        "attempts" => "失败门槛",
+        "window" => "快速窗口（秒）",
+        "slow_attempts" => "低频门槛",
+        "slow_window" => "低频窗口（秒）",
+        "distinct" => "不同来源数",
+        "distributed_window" => "多来源窗口（秒）",
+        "ladder" => "封禁期限（秒）",
+        "permanent_after" => "永久封禁门槛",
+        "source_hits" => "来源命中",
+        "baseline_digest" => "基线确认摘要",
+        "no_root" => "禁止Root登录",
+        "keys" => "仅公钥",
+        "idle_minutes" => "会话空闲分钟",
+        "info" => "信息",
+        "warning" => "提醒",
+        "high" => "高危",
+        "critical" => "紧急",
+        "alert" => "告警",
+        "local" => "本机",
+        "wildcard" => "全接口",
+        "private" => "内网",
+        "external" => "外部",
+        "coverage" => "覆盖范围",
+        "unavailable" => "无法读取",
+        "global_observe" => "全局观察",
+        "off" => "停用",
         "skip" => "跳过来源",
         "entry" => "入口",
         "management" => "当前 SSH 连接",
@@ -392,7 +442,15 @@ fn entries(rows: &[Value], lang: &str) {
                 brief(&r["kind"], lang),
                 brief(&r["network"], lang),
                 if lang == "en" { "Until" } else { "到期" },
-                stamp(&r["until"])
+                if r["until"].as_i64() == Some(i64::MAX) {
+                    if lang == "en" {
+                        "permanent".into()
+                    } else {
+                        "永久".into()
+                    }
+                } else {
+                    stamp(&r["until"])
+                }
             );
         } else {
             println!("  {}", brief(r, lang));
@@ -515,6 +573,7 @@ pub fn display(v: &Value, lang: &str) {
             ("matching_block", "永久黑名单"),
             ("matching_allow", "白名单"),
             ("matching_feeds", "在线来源"),
+            ("observed_feeds", "其中仅观察"),
             ("service_allow", "入口白名单"),
             ("service_block", "入口黑名单"),
             ("excluded_feeds", "此入口已跳过"),
@@ -702,6 +761,96 @@ pub fn display(v: &Value, lang: &str) {
                             brief(&change["after"], lang)
                         );
                     }
+                }
+                continue;
+            }
+            if k == "discovery" {
+                display(x, lang);
+                continue;
+            }
+            if let Some(rows) = x.as_array()
+                && matches!(
+                    k.as_str(),
+                    "incidents"
+                        | "source_stats"
+                        | "bindings"
+                        | "findings"
+                        | "authorized_keys"
+                        | "changes"
+                )
+            {
+                println!("\n  {}   {} ", local(k, lang), rows.len());
+                for row in rows {
+                    let f = |key: &str| brief(&row[key], lang);
+                    match k.as_str() {
+                        "incidents" => println!(
+                            "  #{}  {}  {}  {}  ×{}  {}\n    {}  {}",
+                            f("id"),
+                            stamp(&row["time"]),
+                            f("level"),
+                            f("kind"),
+                            f("count"),
+                            if row["resolved"].is_null() {
+                                ""
+                            } else if en {
+                                "[reviewed]"
+                            } else {
+                                "[已审阅]"
+                            },
+                            f("subject"),
+                            f("detail")
+                        ),
+                        "bindings" => println!(
+                            "  {} {}  {}  {} → {}  {}  {}",
+                            f("engine"),
+                            f("id"),
+                            f("addr"),
+                            f("entry"),
+                            f("inside"),
+                            f("scope"),
+                            f("coverage")
+                        ),
+                        "source_stats" => println!(
+                            "  {:<10} {}  {} {}  {} {}  {} {}s\n    {}   {}  {}",
+                            f("name"),
+                            f("mode"),
+                            if en { "entries" } else { "条目" },
+                            f("entries"),
+                            if en { "hits" } else { "命中" },
+                            f("hits"),
+                            if en { "age" } else { "缓存" },
+                            f("age_seconds"),
+                            f("provider"),
+                            if row["stale"] == true {
+                                "⚠ stale"
+                            } else {
+                                ""
+                            },
+                            f("change")
+                        ),
+                        "findings" => println!(
+                            "  [{}] {} / {}   {}\n    {}  ·  {}",
+                            f("level"),
+                            f("group"),
+                            f("check"),
+                            f("evidence"),
+                            f("action"),
+                            f("recovery")
+                        ),
+                        "changes" => println!("  {}  {}  {}", f("change"), f("type"), f("target")),
+                        _ => println!("  {}", brief(row, lang)),
+                    }
+                }
+                continue;
+            }
+            if matches!(
+                k.as_str(),
+                "defense" | "defaults" | "connection" | "managed" | "backup"
+            ) && let Some(map) = x.as_object()
+            {
+                println!("  {}", local(k, lang));
+                for (key, y) in map {
+                    println!("    {:24}  {}", local(key, lang), brief(y, lang));
                 }
                 continue;
             }

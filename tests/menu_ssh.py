@@ -11,7 +11,7 @@ import termios
 import time
 
 assert os.geteuid() == 0 and os.environ.get("SSH_CONNECTION")
-assert Path("/var/lib/cloud/data/instance-id").read_text().strip() == "vps-security-400"
+assert Path("/var/lib/cloud/data/instance-id").read_text().strip() == "vps-security-500"
 operation = sys.argv[1]
 assert operation in {"reject", "confirm", "cancel", "move"}
 
@@ -38,7 +38,7 @@ p = subprocess.Popen(["/usr/local/sbin/vps-security", "menu"], preexec_fn=own_tt
 try:
     first = expect("选择 > ")
     if operation == "move":
-        os.write(master, b"09\r")
+        os.write(master, b"11\r")
         expect("SSH 操作 > ")
         os.write(master, b"1\r")
         expect("新 SSH 端口 > ")

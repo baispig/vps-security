@@ -153,22 +153,36 @@ pub fn services() -> Vec<String> {
     .collect()
 }
 pub fn listeners() -> Option<BTreeSet<String>> {
-    let s = capture("ss", &["-H", "-lntu"])?;
-    let mut ports = BTreeSet::new();
-    for l in s.lines() {
-        let items: Vec<_> = l.split_whitespace().collect();
-        if items.len() < 5 {
-            continue;
-        }
-        if let Some((addr, port)) = items[4].rsplit_once(':')
-            && !addr.starts_with("127.")
-            && addr != "[::1]"
-            && port.parse::<u16>().is_ok()
-        {
-            ports.insert(format!("{}/{port}", items[0]));
-        }
+    capture("ss", &["-H", "-lntu"]).map(|raw| parse_listeners(&raw))
+}
+pub fn exposure(raw: &str) -> &'static str {
+    let addr = raw
+        .trim_matches(['[', ']'])
+        .split('%')
+        .next()
+        .unwrap_or_default();
+    if addr == "*" {
+        return "wildcard";
     }
-    Some(ports)
+    match addr.parse::<IpAddr>().map(|ip| ip.to_canonical()) {
+        Ok(ip) if ip.is_loopback() => "local",
+        Ok(ip) if ip.is_unspecified() => "wildcard",
+        Ok(IpAddr::V4(ip)) if ip.is_private() || ip.is_link_local() => "private",
+        Ok(IpAddr::V6(ip)) if ip.is_unique_local() || ip.is_unicast_link_local() => "private",
+        Ok(_) => "external",
+        Err(_) => "unknown",
+    }
+}
+fn parse_listeners(raw: &str) -> BTreeSet<String> {
+    raw.lines()
+        .filter_map(|l| {
+            let mut fields = l.split_whitespace();
+            let proto = fields.next()?;
+            let (addr, port) = fields.nth(3)?.rsplit_once(':')?;
+            let port = port.parse::<u16>().ok()?;
+            Some(format!("{proto}/{port} {} {addr}", exposure(addr)))
+        })
+        .collect()
 }
 fn updates() -> Value {
     if Path::new("/usr/bin/apt-get").exists() {
@@ -226,10 +240,31 @@ pub fn score(db: &Db) -> Result<Value> {
     checks.insert(
         "sensitive_ports",
         ports.as_ref().map(|p| {
-            ![23, 2375, 2376, 3306, 5432, 6379, 27017]
-                .iter()
-                .any(|n| p.contains(&format!("tcp/{n}")))
+            ![23, 2375, 2376, 3306, 5432, 6379, 27017].iter().any(|n| {
+                p.iter()
+                    .any(|s| s.starts_with(&format!("tcp/{n} ")) && !s.contains(" local "))
+            })
         }),
+    );
+    if let Ok(h) = db.head() {
+        checks.insert("ssh_guard", Some(h.policy.guard));
+        checks.insert("ssh_rate_limit", Some(h.policy.rate));
+    }
+    checks.insert("integrity_baseline", Some(db.has("baseline")?));
+    checks.insert(
+        "untracked_root",
+        fs::read_to_string("/etc/passwd").ok().map(|s| {
+            !s.lines()
+                .any(|l| l.split(':').nth(2) == Some("0") && !l.starts_with("root:"))
+        }),
+    );
+    checks.insert(
+        "failed_units",
+        capture(
+            "systemctl",
+            &["list-units", "--state=failed", "--no-legend", "--plain"],
+        )
+        .map(|s| s.trim().is_empty()),
     );
     let pending = updates();
     checks.insert(
@@ -243,13 +278,43 @@ pub fn score(db: &Db) -> Result<Value> {
             .and_then(|s| firewall::status(&s).ok())
             .map(|x| x == "enforce"),
     );
+    let policy = db.head().ok().map(|h| h.policy);
+    if detect_mode("auto") != "host" {
+        checks.insert("container_scope", policy.as_ref().map(|p| p.mode != "host"));
+    }
+    let findings=checks.iter().filter(|(_,v)|**v!=Some(true)).map(|(name,v)|{
+        let (level,action)=match *name{
+            "container_scope"=>("warning","18 查看发布端口，核对实际 DNAT 路径"),
+            "untracked_root"=>("critical","26 核对 UID 0 账号与账号基线"),
+            "sensitive_ports"=>("high","查看监听地址及容器发布范围，限制管理入口"),
+            "permitrootlogin"|"passwordauthentication"|"kbdinteractiveauthentication"=>("high","核对 SSH 有效配置及公钥登录，再选择加固"),
+            "cached_updates"=>("warning","刷新系统软件包索引并核对安全更新"),
+            "failed_units"=>("warning","核对失败的 systemd 单元和服务日志"),
+            "integrity_baseline"=>("warning","核对文件和公钥后建立可信基线"),
+            "enforcement"=>("high","运行健康检查，核对观察状态和防火墙"),
+            "ssh_guard"|"ssh_rate_limit"=>("warning","核对 SSH 登录情况与防护等级"),
+            _=>("warning","核对当前内核参数与加固预览")
+        };
+        let (group,evidence,recovery)=match *name{
+            "container_scope"=>("容器",json!(policy.as_ref().map(|p|&p.mode)),"16 恢复转发范围"),
+            "untracked_root"=>("账号",json!("UID 0"),"控制台核对账号备份和 sudo 权限"),
+            "sensitive_ports"=>("网络",json!(ports),"恢复服务监听配置或入口规则"),
+            "permitrootlogin"|"passwordauthentication"|"kbdinteractiveauthentication"=>("SSH",json!(ssh.as_ref().and_then(|s|s.lines().find(|l|l.starts_with(&format!("{name} "))))),"12 恢复上次托管配置"),
+            "cached_updates"=>("更新",pending.clone(),"升级前准备系统快照"),
+            "failed_units"=>("服务",json!(v),"检查 systemctl --failed 并恢复单元配置"),
+            "integrity_baseline"=>("完整性",json!(v),"27 比对独立保存的基线"),
+            "enforcement"|"ssh_guard"|"ssh_rate_limit"=>("防护策略",json!(v),"33 恢复已核验的策略"),
+            _=>("内核",json!(sys.get(*name)),"28 撤销本工具的内核参数")
+        };
+        json!({"group":group,"recovery":recovery,"check":name,"level":if v.is_none(){"unknown"}else{level},"evidence":evidence,"action":action})
+    }).collect::<Vec<_>>();
     let count = checks.values().flatten().count();
     let good = checks.values().filter(|x| **x == Some(true)).count();
     Ok(
-        json!({"score":(good*100).checked_div(count),"assessed":count,"total":checks.len(),"checks":checks,"ports":ports,"cached_updates":pending}),
+        json!({"score":(good*100).checked_div(count),"assessed":count,"total":checks.len(),"checks":checks,"findings":findings,"ports":ports,"cached_updates":pending}),
     )
 }
-fn file_hash(path: &Path) -> Result<Option<String>> {
+fn file_hash(path: &Path, prior: Option<&Value>) -> Result<Option<Value>> {
     use std::{
         io::Read,
         os::fd::{AsRawFd, FromRawFd},
@@ -295,17 +360,50 @@ fn file_hash(path: &Path) -> Result<Option<String>> {
         info.is_file() && info.len() <= 2097152,
         "unsupported or oversized file"
     );
+    let signature = json!([
+        info.dev(),
+        info.ino(),
+        info.len(),
+        info.ctime(),
+        info.ctime_nsec(),
+        info.mtime(),
+        info.mtime_nsec()
+    ]);
+    if let Some(cache) = prior.filter(|v| v["stat"] == signature) {
+        return Ok(Some(cache.clone()));
+    }
     let mut data = Vec::new();
     dir.take(2097153).read_to_end(&mut data)?;
     ensure!(data.len() <= 2097152, "file grew during inspection");
-    Ok(Some(format!(
-        "{:o}:{}:{}",
-        info.mode(),
-        info.uid(),
-        hash(&data)
-    )))
+    let mut row = json!({"stat":signature,"mode":format!("{:o}",info.mode()&0o7777),"uid":info.uid(),"gid":info.gid(),"sha256":hash(&data)});
+    if path.ends_with("authorized_keys") {
+        row["keys"] = json!(key_ids(&data));
+    }
+    Ok(Some(row))
 }
-pub fn inventory() -> Value {
+fn key_ids(bytes: &[u8]) -> Vec<String> {
+    use base64::{
+        Engine,
+        engine::general_purpose::{STANDARD, STANDARD_NO_PAD},
+    };
+    String::from_utf8_lossy(bytes)
+        .lines()
+        .filter(|s| !s.trim_start().starts_with('#'))
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let kind = fields.find(|f| {
+                f.starts_with("ssh-") || f.starts_with("ecdsa-") || f.starts_with("sk-")
+            })?;
+            let data = STANDARD.decode(fields.next()?).ok()?;
+            Some(format!(
+                "{kind} SHA256:{}",
+                STANDARD_NO_PAD.encode(Sha256::digest(&data))
+            ))
+        })
+        .take(1024)
+        .collect()
+}
+pub fn inventory(cache: Option<&Value>) -> Value {
     let mut paths: Vec<_> = [
         "/etc/passwd",
         "/etc/group",
@@ -395,7 +493,7 @@ pub fn inventory() -> Value {
         .into_iter()
         .filter_map(|p| {
             if let Ok(target) = fs::read_link(&p) {
-                return Some((p, format!("link:{}", target.display())));
+                return Some((p, json!({"symlink":target.display().to_string()})));
             }
             if p.starts_with("/etc/ssh")
                 && p.symlink_metadata()
@@ -403,7 +501,7 @@ pub fn inventory() -> Value {
             {
                 permissions.push(p.clone())
             }
-            let h = match file_hash(&p) {
+            let h = match file_hash(&p, cache.and_then(|c| c["files"].get(p.to_str()?))) {
                 Ok(x) => x?,
                 Err(e) => {
                     skipped.insert(p, e.to_string());
@@ -413,32 +511,35 @@ pub fn inventory() -> Value {
             Some((p, h))
         })
         .collect();
-    json!({"unreadable":skipped,"files":files,"listeners":listeners(),"uid_zero":uid_zero,"permission_review":permissions})
+    permissions.sort();
+    permissions.dedup();
+    json!({"schema":5,"unreadable":skipped,"files":files,"listeners":listeners(),"uid_zero":uid_zero,"permission_review":permissions})
 }
-pub fn drift(before: &Value, current: &Value) -> Vec<String> {
-    let mut changes = vec![];
-    for key in ["listeners", "uid_zero", "permission_review", "unreadable"] {
-        if before[key] != current[key] {
-            changes.push(key.to_owned());
-        }
-    }
-    if let (Some(a), Some(b)) = (before["files"].as_object(), current["files"].as_object()) {
-        for k in a.keys().chain(b.keys()).collect::<BTreeSet<_>>() {
-            if a.get(k) != b.get(k) {
-                changes.push(k.to_string())
-            }
-        }
-    }
-    changes
-}
-pub fn audit(db: &Db, record: bool) -> Result<Value> {
-    let current = inventory();
-    let changes = db.get::<Value>("baseline")?.map(|a| drift(&a, &current));
+pub fn audit(db: &Db, record: bool, digest: Option<String>) -> Result<Value> {
+    let current = inventory(None);
+    let previous = db.get::<Value>("baseline")?;
+    let changes = previous.as_ref().map(|a| integrity::diff(a, &current));
+    let token = integrity::review_token(&previous, &current)?;
     if record {
-        db.set("baseline", &current)?;
+        let _l = db::lock()?;
+        policy::ready(db)?;
+        ensure!(
+            digest.as_deref() == Some(token.as_str()) && previous == db.get("baseline")?,
+            "先审阅 audit 的结果，再带 --digest 提交，期间基线和文件不能变动"
+        );
+        ensure!(
+            current["listeners"].is_array()
+                && !current["uid_zero"].as_array().is_none_or(|a| a.is_empty()),
+            "无法核对端口或账号，未保存基线"
+        );
+        db.tx(|| {
+            db.set("baseline", &current)?;
+            db.del("drift-key")?;
+            incidents::emit(db, 1, "baseline", "host", "已核验并保存完整基线")
+        })?;
     }
     Ok(
-        json!({"assessment":score(db)?,"services":services(),"changes":changes,"baseline_recorded":record,
+        json!({"authorized_keys":integrity::keys(&current)["authorized_keys"],"baseline_digest":token,"assessment":score(db)?,"services":services(),"changes":changes,"baseline_recorded":record,
  "unreadable":current["unreadable"],"uid_zero":current["uid_zero"],"permissions":current["permission_review"],
  "disk":capture("df",&["-h","/","/var/log"]),"journal":capture("journalctl",&["--disk-usage"]),
  "load":fs::read_to_string("/proc/loadavg").ok(),"free":capture("free",&["-m"]),
@@ -451,4 +552,14 @@ pub fn hardened() -> bool {
     let sys = kernel();
     BASE.iter()
         .all(|(k, min)| sys.get(*k).is_none_or(|v| v >= min))
+}
+
+#[test]
+fn listener_addresses_are_part_of_the_identity() {
+    let fixture = |addr: &str| parse_listeners(&format!("tcp LISTEN 0 128 {addr}:5432 0.0.0.0:*"));
+    for addr in ["0.0.0.0", "[::]", "*", "127.0.0.1"] {
+        assert_ne!(fixture(addr), fixture("10.1.2.3"))
+    }
+    assert_ne!(fixture("[::]"), fixture("0.0.0.0"));
+    assert_eq!(exposure("[::1]"), "local");
 }

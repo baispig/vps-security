@@ -59,7 +59,7 @@ disable_root: true
 package_update: false
 package_upgrade: false
 EOF
-echo 'instance-id: vps-security-400' > meta-data
+echo 'instance-id: vps-security-500' > meta-data
 cloud-localds seed.img user-data meta-data
 qemu-img create -q -f qcow2 -F qcow2 -b "$lab/base.img" root.img 7G
 python3 - <<'PY' >port
@@ -77,6 +77,7 @@ guest(){ ssh -F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKe
 accel=(-accel tcg -cpu max)
 if [[ -r /dev/kvm && -w /dev/kvm ]];then accel=(-accel kvm -cpu host);fi
 cpus=2 ram=1024
+if [[ ${VPS_LARGE:-0} == 1 ]]; then ram=3072; fi
 if [[ ${VPS_SMALL:-0} == 1 ]]; then cpus=1 ram=512; fi
 "qemu-system-$arch" "${accel[@]}" "${machine[@]}" -smp "$cpus" -m "$ram" -display none -monitor none \
   -serial file:console.log -nic "user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:$(cat port)-:22,hostfwd=tcp:127.0.0.1:$(cat port2)-:22442" \
@@ -103,7 +104,7 @@ hash=$(sha256sum < "$bin")
 # GitHub artifact downloads do not preserve the executable bit. Probe the
 # executable copy in the guest, exactly where it will be installed.
 version=$(guest './vps --version')
-[[ $version =~ ^vps-security[[:space:]]4[.][0-9]+[.][0-9]+$ ]]
+[[ $version =~ ^vps-security[[:space:]]5[.][0-9]+[.][0-9]+$ ]]
 # Local binaries have no release signature. Exercise the fail-closed path
 # first, then stub only that call in the disposable offline test installer.
 sed -e "s/^commit=.*/commit=1111111111111111111111111111111111111111/" -e "s/^tag=.*/tag=v${version#* }/" -e "s/^sha_$arch=.*/sha_$arch=${hash%% *}/" "$installer" | guest 'cat >installer'
@@ -159,20 +160,27 @@ else
   v cancel
 fi
 v check 198.51.100.23 | grep '"decision":"no-match"'
-if [[ $1 == 512 ]];then
-  # A real disk, 99,998 candidate addresses plus the two confirmed allow entries.
+if [[ $1 == 512 || $1 == 3072 ]];then
+  # Two confirmed allow entries are included in the policy limit.
+  records=1000000
+  if [[ $1 == 512 ]];then records=100000;fi
   v export > current.toml
-  python3 - <<'PY'
+  python3 - "$records" <<'PY'
+import sys
 from pathlib import Path
 current=Path("current.toml").read_text()
 assert "block = []" in current
-block=",\n".join(f'"2001:db8:ee::{i//32768:x}:{(2*i)%65536:x}/128"' for i in range(99998))
+block=",\n".join(f'"2001:db8:ee::{i//32768:x}:{(2*i)%65536:x}/128"' for i in range(int(sys.argv[1])-2))
 Path("large.toml").write_text(current.replace("block = []", "block = [\n"+block+"\n]")+
     '\n[[services]]\nentry = "host/udp/443"\nobserve = true\n')
 PY
   digest=$(v plan large.toml | python3 -c 'import json,sys; print(json.load(sys.stdin)["policy_digest"])')
   v apply large.toml --commit --digest "$digest" |grep '"pending":true'
-  echo "PASS 100k entries staged on one CPU / 512 MiB guest"
+  if [[ $records == 1000000 ]];then
+    # Last non-adjacent address of the injected set, in the last partition.
+    v check 2001:db8:ee::1e:847a --port 443 |grep '"reason":"global-block"'
+  fi
+  echo "PASS $records entries staged on disk / $1 MiB guest"
 else
   v service host/udp/443 --observe on --commit |grep '"pending":true'
 fi
@@ -215,6 +223,42 @@ echo "PASS permanent SSH-only block survived guest reboot"
 sudo systemctl start vps-security-monitor
 /usr/local/sbin/vps-security --json status | grep '"expired":false'
 GUEST
+if [[ $distro == ubuntu || $distro == debian ]];then
+  for setting in keys no-root restore reset;do
+    guest "bash -se -- $setting" <<'GUEST'
+set -euo pipefail
+v(){ sudo --preserve-env=SSH_CONNECTION /usr/local/sbin/vps-security --json "$@"; }
+digest=$(v ssh-access "$1" | sed -nE 's/.*"policy_digest":"([0-9a-f]{64})".*/\1/p')
+test -n "$digest"
+v ssh-access "$1" --commit --digest "$digest" | sed -nE 's/.*"confirmation_code":"([0-9a-f]{12})".*/\1/p' >auth-code
+test -s auth-code
+if v confirm "$(cat auth-code)";then exit 1;fi
+GUEST
+    # shellcheck disable=SC2016
+    guest 'sudo --preserve-env=SSH_CONNECTION /usr/local/sbin/vps-security --json confirm "$(cat auth-code)"'
+    case "$setting" in
+      keys) guest 'sudo sshd -T' | grep '^authenticationmethods publickey$';;
+      no-root) guest 'sudo sshd -T' | grep '^permitrootlogin no$';;
+      restore) guest 'sudo grep "^AuthenticationMethods publickey" /etc/ssh/sshd_config.d/00-vps-security-access.conf';;
+      reset) guest 'sudo test ! -e /etc/ssh/sshd_config.d/00-vps-security-access.conf';;
+    esac
+  done
+  echo 'PASS SSH public-key proof, independent login, disable root, restore and reset'
+  if [[ $distro == ubuntu ]];then
+    guest 'bash -se' <<'GUEST'
+set -euo pipefail
+v(){ sudo --preserve-env=SSH_CONNECTION /usr/local/sbin/vps-security --json "$@"; }
+digest=$(v ssh-access idle 5 | sed -nE 's/.*"policy_digest":"([0-9a-f]{64})".*/\1/p')
+test -n "$digest"
+v ssh-access idle 5 --commit --digest "$digest" |grep '"pending":true'
+sudo sshd -T |grep '^channeltimeout session='
+v cancel
+sudo test ! -e /etc/ssh/sshd_config.d/00-vps-security-access.conf
+v health |grep '"ok":true'
+echo 'PASS SSH ChannelTimeout and explicit rollback'
+GUEST
+  fi
+fi
 if [[ $distro == opensuse ]];then
   guest 'bash -se' <<'GUEST'
 set -euo pipefail
@@ -251,7 +295,7 @@ GUEST
 import socket,subprocess
 from pathlib import Path
 dropin=Path("/etc/ssh/sshd_config.d/00-vps-security-port.conf")
-assert Path("/var/lib/cloud/data/instance-id").read_text().strip()=="vps-security-400"
+assert Path("/var/lib/cloud/data/instance-id").read_text().strip()=="vps-security-500"
 with socket.socket() as server:
     server.bind(("127.0.0.1",22442))
     server.listen()
@@ -320,7 +364,11 @@ if [[ -n ${VPS_RUNTIME:-} ]]; then
     [[ $code =~ ^[0-9a-f]{12}$ ]]
     guest "sudo --preserve-env=SSH_CONNECTION /usr/local/sbin/vps-security confirm $code"
   }
-  change_and_confirm scope "$VPS_RUNTIME" --ports 18080 --commit
+  detected=$(guest "sudo /usr/local/sbin/vps-security --json containers $VPS_RUNTIME --protect")
+  grep 'dnat/tcp/18080' <<<"$detected"
+  digest=$(sed -nE 's/.*"policy_digest":"([0-9a-f]{64})".*/\1/p' <<<"$detected")
+  [[ $digest =~ ^[0-9a-f]{64}$ ]]
+  change_and_confirm containers "$VPS_RUNTIME" --protect --commit --digest "$digest"
   guest 'bash probe pass'
   change_and_confirm list block add 192.0.2.2 --entry dnat/tcp/18080
   guest 'bash probe drop'
@@ -334,8 +382,8 @@ v(){ sudo --preserve-env=SSH_CONNECTION /usr/local/sbin/vps-security --json "$@"
 v uninstall --confirm --purge
 test ! -e /usr/local/sbin/vps-security
 test ! -e /etc/systemd/system/vps-security-boot.service
-if sudo nft list tables | grep -q vps_guard4;then exit 1;fi
-leftover=$(sudo find /var/lib/vps-security-v4 -mindepth 1 -print -quit)
+if sudo nft list tables | grep -q vps_guard5;then exit 1;fi
+leftover=$(sudo find /var/lib/vps-security-v5 -mindepth 1 -print -quit)
 if [[ -n $leftover ]];then echo "unexpected file after purge: $leftover";exit 1;fi
 if sudo systemctl --failed --no-legend |grep -q vps-security;then
   sudo journalctl -b -u vps-security-recovery --no-pager |tail -20

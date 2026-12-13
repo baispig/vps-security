@@ -26,6 +26,8 @@ macro_rules! field {
         }
     };
 }
+#[path = "center.rs"]
+mod center;
 impl Console<'_> {
     pub(super) fn input(&self, prompt: &str) -> Result<Option<String>> {
         print!("  {prompt} > ");
@@ -291,6 +293,9 @@ impl Console<'_> {
         if keep {
             let active = self.db.get::<State>("active")?;
             let mut doc = policy::preview(active.as_ref(), &p.next)?;
+            if let Some(plan) = &p.ssh_auth {
+                doc["changes"]["ssh_auth"] = plan.changes();
+            }
             doc["remote_confirmation"] = json!(false);
             if !self.review(&doc, self.tr("确认保留本次变更？", "Keep this change?"))? {
                 return Ok(Back);
@@ -397,8 +402,8 @@ impl Console<'_> {
             println!(
                 "  {}",
                 self.tr(
-                    "未找到对应的封禁。在线名单请到 16 查看。",
-                    "No matching block. See 16 for online feeds."
+                    "未找到对应的封禁。在线名单请到 21 查看。",
+                    "No matching block. See 21 for online feeds."
                 )
             );
             if host {
@@ -432,8 +437,8 @@ impl Console<'_> {
             println!(
                 "  {}",
                 self.tr(
-                    "这会解除整个网段的封禁。仅放行单个 IP 可用 10 设置白名单。",
-                    "This removes the entire network block. Use 10 to allow just one IP."
+                    "这会解除整个网段的封禁。仅放行单个 IP 可用 09 设置白名单。",
+                    "This removes the entire network block. Use 09 to allow just one IP."
                 )
             );
             let Some(value) = self.input(self.tr(
@@ -583,8 +588,8 @@ impl Console<'_> {
             println!(
                 "  {}",
                 self.tr(
-                    "当前只保护本机。要设置容器转发，请先打开 11。",
-                    "Local only. Set up forwarding in 11 first."
+                    "当前只保护本机。要设置容器转发，请先打开 16。",
+                    "Local only. Set up forwarding in 16 first."
                 )
             );
         }
@@ -948,7 +953,7 @@ impl Console<'_> {
         if self.db.has("pending")?
             && !matches!(
                 task,
-                Explain | Logins | Daily | Timed | Counters | Alerts | Score
+                Explain | Logins | Daily | Timed | Counters | ReviewFeeds | Score
             )
         {
             println!(
@@ -962,7 +967,7 @@ impl Console<'_> {
         }
         if !matches!(
             task,
-            Health | Daily | Timed | Logins | Score | Counters | Feeds | Alerts | Uninstall
+            Health | Daily | Timed | Logins | Score | Counters | Feeds | ReviewFeeds | Uninstall
         ) {
             println!(
                 "  {}\n",
@@ -976,7 +981,8 @@ impl Console<'_> {
             }
             Explain => return self.explain(seed),
             Logins => {
-                self.run_cli(["events"])?;
+                self.run_cli(["events", "--kind", "accepted", "--limit", "10"])?;
+                self.run_cli(["events", "--kind", "failed", "--limit", "10"])?;
             }
             Daily => {
                 self.run_cli(["report"])?;
@@ -1138,8 +1144,8 @@ impl Console<'_> {
                         println!(
                             "  {}",
                             tr(
-                                "当前没有在线来源。选择 18 预览启用。",
-                                "No feeds. Use 18 to enable."
+                                "当前没有在线来源。选择 24 预览启用。",
+                                "No feeds. Use 24 to enable."
                             )
                         );
                     }
@@ -1184,8 +1190,8 @@ impl Console<'_> {
                     println!(
                         "  {}",
                         tr(
-                            "没有可刷新的来源。选择 18 启用。",
-                            "No feeds enabled. Use 18."
+                            "没有可刷新的来源。选择 24 启用。",
+                            "No feeds enabled. Use 24."
                         )
                     );
                     return Ok(Pause);
@@ -1208,10 +1214,49 @@ impl Console<'_> {
                 );
                 return self.preview(vec!["online".into()]);
             }
-            Alerts => {
-                self.run_cli(["telegram", "status"])?;
+            ReviewFeeds => {
+                let names = self.db.head()?.policy.sources();
+                if names.is_empty() {
+                    println!(
+                        "  {}",
+                        tr(
+                            "没有已启用的来源。选择 24 查看默认来源。",
+                            "No active feeds. Use 24 to see defaults."
+                        )
+                    );
+                    return Ok(Pause);
+                }
+                let labels = names.iter().map(String::as_str).collect::<Vec<_>>();
+                let i =
+                    field!(self.pick(tr("核对本地候选快照", "Review a cached candidate"), &labels));
+                let doc = self.read_cli(&["candidate".into(), names[i - 1].clone()])?;
+                display(&doc, self.lang);
+                if doc["approval_required"] == true {
+                    println!(
+                        "  {}",
+                        tr(
+                            "需逐项核对本次刷新列出的所有异常来源。此处使用刷新返回的整批摘要。",
+                            "Review every flagged feed first. Use the batch digest returned by refresh."
+                        )
+                    );
+                    let digest = field!(self.ask(
+                        tr("整批审批摘要，0 返回", "Batch digest, 0 to return"),
+                        |s| {
+                            (s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit()))
+                                .then(|| s.to_string())
+                        },
+                        tr("需要 64 位十六进制摘要", "Expected a 64-digit hex digest")
+                    ));
+                    if self.confirm(tr(
+                        "已核对本批全部差异，批准本次刷新？",
+                        "Approve the entire reviewed batch?",
+                    ))? {
+                        self.run_cli(["refresh", "--approve", &digest])?;
+                    }
+                }
             }
             Telegram => {
+                self.run_cli(["telegram", "status"])?;
                 let n = field!(self.pick(
                     tr("通知操作", "Notifications"),
                     &[
@@ -1228,17 +1273,24 @@ impl Console<'_> {
                 self.run_cli(["telegram", ["enable", "test", "disable"][n - 1]])?;
             }
             Audit => {
-                if self.run_cli(["audit"])?
-                    && self.confirm(tr(
-                        "用当前状态替换审计基线？",
-                        "Replace the audit baseline?",
-                    ))?
-                {
-                    self.run_cli(["audit", "--record"])?;
+                let doc = self.read_cli(&["audit".into()])?;
+                display(&doc, self.lang);
+                if self.confirm(tr(
+                    "已核实全部变化，使用当前状态替换可信基线？",
+                    "Reviewed all changes? Replace trusted baseline?",
+                ))? {
+                    self.run_cli([
+                        "audit",
+                        "--record",
+                        "--digest",
+                        doc["baseline_digest"].as_str().context("missing digest")?,
+                    ])?;
                 } else {
                     return Ok(Back);
                 }
             }
+            Center | Access | Keys | AllowSSH | Containers | Intel | Notify | Behavior
+            | Escalate | Baseline => return self.extra(task),
             Export => return self.export_policy(),
             Import => {
                 let file = field!(self.ask(

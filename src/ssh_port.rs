@@ -162,7 +162,7 @@ fn owns(pid: u32, ids: &BTreeSet<String>) -> bool {
         })
     })
 }
-fn login_on(port: u16) -> Result<()> {
+pub(crate) fn login_on(port: u16) -> Result<()> {
     let ids = sockets("01", port)?;
     let mut pid = std::process::id();
     for _ in 0..48 {

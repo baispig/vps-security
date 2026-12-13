@@ -24,6 +24,10 @@ pub struct Policy {
     pub guard: bool,
     pub harden: bool,
     pub ipv6_prefix: u8,
+    pub defense: defense::Settings,
+    pub watch_sources: Vec<String>,
+    pub disabled_drop: Vec<String>,
+    pub ssh_allow: Vec<IpNet>,
 }
 impl Default for Policy {
     fn default() -> Self {
@@ -46,6 +50,10 @@ impl Default for Policy {
             guard: false,
             harden: false,
             ipv6_prefix: 128,
+            defense: Default::default(),
+            watch_sources: vec![],
+            disabled_drop: vec![],
+            ssh_allow: vec![],
         }
     }
 }
@@ -78,8 +86,8 @@ pub fn duration(s: &str) -> Result<i64> {
     ensure!((1..=2592000).contains(&x), "valid range 1s..30d");
     Ok(x)
 }
-pub fn peer() -> Option<(IpAddr, u16)> {
-    let s = std::env::var("SSH_CONNECTION").ok().or_else(|| {
+pub fn transport_env() -> Option<String> {
+    std::env::var("SSH_CONNECTION").ok().or_else(|| {
         let mut pid = std::process::id();
         for _ in 0..40 {
             if let Ok(raw) = fs::read(format!("/proc/{pid}/environ")) {
@@ -102,7 +110,10 @@ pub fn peer() -> Option<(IpAddr, u16)> {
             }
         }
         None
-    })?;
+    })
+}
+pub fn peer() -> Option<(IpAddr, u16)> {
+    let s = transport_env()?;
     let v: Vec<_> = s.split_whitespace().collect();
     if v.len() != 4 {
         return None;
@@ -143,12 +154,13 @@ impl Policy {
             "invalid ports"
         );
         ensure!(
-            (self.mode == "host") == self.ports.is_empty(),
+            (self.mode == "host")
+                == (self.ports.is_empty() && !self.services.iter().any(|r| r.entry.forward)),
             "host mode requires zero forwarded ports, docker/podman require ports"
         );
         ensure!(
-            self.allow.len() + self.block.len() <= 100000,
-            "too many manual entries"
+            self.allow.len() + self.block.len() <= 1_000_000,
+            "手工黑白名单合计上限 1,000,000 条"
         );
         for n in self.allow.iter().chain(&self.block) {
             ensure!(n.prefix_len() > 0 && n.trunc() == *n, "non-canonical CIDR");
@@ -156,6 +168,26 @@ impl Policy {
         ensure!(
             self.asns.len() <= 32 && !self.asns.iter().any(|a| *a == 0 || *a == u32::MAX),
             "invalid ASN list"
+        );
+        self.defense.validate()?;
+        ensure!(
+            self.ssh_allow.len() <= 128
+                && self
+                    .ssh_allow
+                    .iter()
+                    .all(|n| n.trunc() == *n && n.prefix_len() > 0),
+            "SSH 来源最多 128 个规范地址或网段"
+        );
+        ensure!(
+            self.disabled_drop
+                .iter()
+                .all(|s| matches!(s.as_str(), "DROP4" | "DROP6")),
+            "invalid DROP selection"
+        );
+        let active = self.sources();
+        ensure!(
+            self.watch_sources.iter().all(|s| active.contains(s)),
+            "观察来源必须已启用"
         );
         ingress::validate(self)?;
         Ok(())
@@ -182,6 +214,10 @@ impl Policy {
             guard: self.guard,
             harden: self.harden,
             ipv6_prefix: self.ipv6_prefix,
+            defense: self.defense.clone(),
+            watch_sources: self.watch_sources.clone(),
+            disabled_drop: self.disabled_drop.clone(),
+            ssh_allow: self.ssh_allow.clone(),
         }
     }
     pub fn normalize(&mut self) {
@@ -198,6 +234,11 @@ impl Policy {
         self.ports.dedup();
         self.asns.sort_unstable();
         self.asns.dedup();
+        for v in [&mut self.watch_sources, &mut self.disabled_drop] {
+            v.sort();
+            v.dedup();
+        }
+        self.ssh_allow = IpNet::aggregate(&self.ssh_allow);
     }
     pub fn switches(&self) -> [bool; 3] {
         [self.rate, self.guard, self.heal]
@@ -229,6 +270,7 @@ impl Policy {
         if self.dshield {
             names.push("DShield".into())
         }
+        names.retain(|n| !self.disabled_drop.contains(n));
         names.sort();
         names.dedup();
         names
@@ -248,6 +290,7 @@ pub struct State {
     pub stale: Vec<String>,
     pub generation: u64,
     pub kernel: String,
+    pub partitions: BTreeMap<String, Vec<IpAddr>>,
 }
 impl State {
     pub fn digest(&self, base: u64) -> Result<String> {
@@ -275,6 +318,9 @@ pub struct Ban {
     pub until: i64,
 }
 impl Ban {
+    pub fn permanent(&self) -> bool {
+        self.kind == "auto" && self.until == i64::MAX
+    }
     pub fn set(&self) -> Result<String> {
         ensure!(
             matches!(self.kind.as_str(), "manual" | "auto" | "trust"),

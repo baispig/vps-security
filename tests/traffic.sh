@@ -128,7 +128,7 @@ for family in 4 6; do
   received initial
   # Insert a fixture in this isolated namespace. New connections must be
   # denied at the SSH port only. The existing stream must still carry data.
-  nft "add element inet vps_guard4 auto$family { $src timeout 30s }"
+  nft "add element inet vps_guard5 auto$family { $src timeout 30s }"
   echo established >&3
   received established
   exec 3>&-
@@ -139,8 +139,16 @@ for family in 4 6; do
   v trust "$src" --for 30s
   probe pass "$dst" 8080
   v trust "$src" --revoke
-  nft "delete element inet vps_guard4 auto$family { $src }"
+  nft "delete element inet vps_guard5 auto$family { $src }"
   echo "PASS IPv$family established stream, SSH-only ban and temporary trust"
+  v ssh-allow 192.0.2.99 --commit
+  v check "$src" --port 8080 |grep '"reason":"ssh-allow"'
+  probe drop "$dst" 8080
+  probe pass "$dst" 443
+  v ssh-allow "$src" --commit
+  probe pass "$dst" 8080
+  v ssh-allow none --commit
+  echo "PASS IPv$family SSH source restriction, opposite-family default deny and HTTPS isolation"
   v list block add "$src" --entry host/tcp/8080
   probe drop "$dst" 8080
   probe pass "$dst" 443
@@ -171,7 +179,7 @@ ip route add 11.12.13.2 dev left
 ip -6 route add 2606:4700:ffaa::2 dev left
 python3 - <<'PY'
 import hashlib,json,sqlite3,time
-with sqlite3.connect("/var/lib/vps-security-v4/state.db") as db:
+with sqlite3.connect("/var/lib/vps-security-v5/state.db") as db:
     def store(k,nets):
         t=int(time.time())
         raw=json.dumps(dict(fetched=t,published=t,nets=nets,credit="test fixture"),separators=(',',':'))
@@ -217,6 +225,18 @@ for family in 4 6;do
   else
     dst=2001:db8:1::1; web=2001:db8:1::3; src=2606:4700:ffaa::2; both=2606:4700:ffaa::3
   fi
+  choose_source(){
+    local digest
+    digest=$(v sources AS31898 "$1" | python3 -c 'import sys,json;print(json.load(sys.stdin)["policy_digest"])')
+    v sources AS31898 "$1" --commit --digest "$digest"
+  }
+  choose_source observe
+  test_path pass "$src" "$dst" 8080
+  v check "$src" --port 8080 |grep '"policy_action":"observe"'
+  test_path drop "$both" "$dst" 8080
+  v check "$both" --port 8080 | grep '"reason":"DROP' | grep '"observed_feeds":\["AS31898"\]'
+  v status |python3 -c 'import json,sys;c=json.load(sys.stdin)["source_hits"]; assert c["AS31898"]>=2 and c["DROP4"]+c["DROP6"]>=1,c'
+  choose_source block
   test_path drop "$src" "$dst" 8080
   test_path pass "$src" "$web" 443
   test_path pass "$src" "$dst" 443
@@ -248,4 +268,28 @@ for family in 4 6;do
   v service dnat/tcp/443 --observe off --commit
   v health
   echo "PASS IPv$family real ingress isolation / local exception / AS + DROP overlap / translation"
+done
+
+# Make the client the first exact address in the second partition. Exercise
+# the live packet path and incremental deletes across an actual set boundary.
+generation=$(v status |python3 -c 'import json,sys;print(json.load(sys.stdin)["generation"])')
+python3 - "$tmp/rules.toml" "$generation" <<'PY'
+import sys
+with open(sys.argv[1],"w") as f:
+    print(f"schema=5\nbase_generation={int(sys.argv[2])}\nprofile='light'\nasns=[]\ndrop_feed=false\nblock=[",file=f)
+    for n in range(65536):
+        print(f'"10.10.{n//256}.{n%256}/32","2001:db8::{n:x}/128",',file=f)
+    print('"198.18.1.2/32","2001:db8:1::2/128"]',file=f)
+PY
+digest=$(v plan "$tmp/rules.toml" |python3 -c 'import json,sys;print(json.load(sys.stdin)["policy_digest"])')
+v apply "$tmp/rules.toml" --commit --digest "$digest"
+for family in 4 6;do
+  if [[ $family == 4 ]];then dst=198.18.1.1; src=198.18.1.2; else dst=2001:db8:1::1; src=2001:db8:1::2;fi
+  probe drop "$dst" 8080
+  v list block del "$src"
+  probe pass "$dst" 8080
+  v list block add "$src"
+  probe drop "$dst" 8080
+  v health
+  echo "PASS IPv$family partition boundary, live delete and re-add"
 done

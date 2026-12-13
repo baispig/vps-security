@@ -338,6 +338,7 @@ pub struct Retry {
     pub reason: String,
     asns: Vec<u32>,
     drop_feed: bool,
+    disabled_drop: Vec<String>,
     dshield: bool,
 }
 impl Retry {
@@ -345,6 +346,7 @@ impl Retry {
         Policy {
             asns: self.asns.clone(),
             drop_feed: self.drop_feed,
+            disabled_drop: self.disabled_drop.clone(),
             dshield: self.dshield,
             ..Policy::default()
         }
@@ -373,6 +375,7 @@ fn failed(db: &Db, p: &Policy, source: &str, initial: bool, reason: &str) -> Res
         reason: reason.into(),
         asns: p.asns.clone(),
         drop_feed: p.drop_feed,
+        disabled_drop: p.disabled_drop.clone(),
         dshield: p.dshield,
     })
 }

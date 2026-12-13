@@ -1,15 +1,15 @@
-# VPS Security 4.0
+# VPS Security 5.0
 
 给单台 Linux VPS 用的防护工具。一个 Rust 程序管理 nftables、SSH 防护、在线名单和主机审计。无需管理账号或 Web 端口。
 
-**仅支持全新部署和本代格式。** 不接管已有程序、规则表或未知数据库。下方命令固定使用 [v4.0.0 正式版附件](https://github.com/baispig/vps-security/releases/tag/v4.0.0)，请先确认附件可用。测试源码请看[构建与验收](docs/development.md)。
+**v5 开发分支，仅供全新部署。** 使用 schema 5、独立状态目录和独立规则表。不会导入旧版策略、令牌或历史记录。发现同名服务或不明程序会停止。测试当前分支请看[构建与验收](docs/development.md)。
 
 ## 一键安装
 
-在使用 systemd 的 Linux 主机上打开 Bash，准备好 curl、系统 CA 和 sudo 或 root 权限。**保留当前 SSH 窗口**，并确认自己能打开第二条独立连接。
+**以下命令在 [v5.0.0 的正式附件](https://github.com/baispig/vps-security/releases/tag/v5.0.0) 发布后可用。** 在使用 systemd 的 Linux 主机上打开 Bash，准备好 curl、系统 CA 和 sudo 或 root 权限。**保留当前 SSH 窗口**，并确认自己能打开第二条独立连接。
 
 ```bash
-(s=$(curl -qfsSL https://github.com/baispig/vps-security/releases/download/v4.0.0/install.sh) && bash -c "$s" --)
+(s=$(curl -qfsSL https://github.com/baispig/vps-security/releases/download/v5.0.0/install.sh) && bash -c "$s" --)
 ```
 
 默认保护本机入站，启用 AS31898 和双栈 Spamhaus DROP。整段 ASN 包含正常用户，公开网站建议[先观察或单独设置入口](docs/install.md)。默认不接管容器转发，不修改 SSH 登录方式。
@@ -25,16 +25,22 @@
 | 目标 | 菜单 | 直接运行 |
 | --- | --- | --- |
 | 确认防护是否正常 | 01 健康检查 | `sudo vps-security health` |
-| 同一 IP 对比 SSH、网站和转发入口 | 02 查 IP 拦截原因 | `sudo vps-security check 192.0.2.9 --compare` |
+| 同一 IP 对比 SSH、网站和转发入口 | 02 查IP原因 | `sudo vps-security check 192.0.2.9 --compare` |
 | 永久封禁 IP 或网段 | 07 → 永久封禁 → 选范围 | `sudo vps-security list block add 192.0.2.9 --preview` |
-| 换 SSH 登录端口 | 09 → 更换 SSH 端口 | `sudo vps-security ssh-port 22442` 只预览 |
+| 换 SSH 登录端口 | 11 → 更换 SSH 端口 | `sudo vps-security ssh-port 22442` 只预览 |
 | 解除临时或永久封禁 | 08 解除封禁 | `sudo vps-security check 192.0.2.9 --compare` 先查原因 |
-| 只给网站跳过 AS31898 | 12 端口规则 | `sudo vps-security service host/tcp/443 --skip AS31898`，先预览 |
-| 只给特定入口加白名单 | 10 黑名单与白名单 | `sudo vps-security list allow add 192.0.2.9 --entry host/tcp/443 --preview` |
-| 查看系统与基线差异 | 21 主机审计与基线 | `sudo vps-security audit` |
-| 看各入口的丢包和观察计数 | 13 入口命中统计 | `sudo vps-security status` |
+| 只给网站跳过 AS31898 | 17 端口规则 | `sudo vps-security service host/tcp/443 --skip AS31898`，先预览 |
+| 只给特定入口加白名单 | 09 黑白名单 | `sudo vps-security list allow add 192.0.2.9 --entry host/tcp/443 --preview` |
+| 查看系统与基线差异 | 26 巡检与变更 | `sudo vps-security audit` |
+| 看各入口的丢包和观察计数 | 19 命中统计 | `sudo vps-security status` |
+| 查看高危事件 | 05 事件中心 | `sudo vps-security events --level high --open` |
+| 设置自动封禁时长 | 10 递进封禁 | `sudo vps-security defense` |
+| 核验公钥登录、限制 Root | 12 登录加固、13 公钥与权限 | `sudo vps-security ssh-access` |
+| 找出容器端口遗漏 | 18 容器发现 | `sudo vps-security containers` |
+| 只观察一个来源 | 22 来源与动作 | `sudo vps-security sources AS31898 observe` |
+| 查看登录异常检测规则 | 29 行为检测 | `sudo vps-security defense` |
 
-首页直接输入 IP 就能排查误封。也可键入 `网站`、`Podman`、`AS31898` 搜索，用方向键选择并按回车。`?` 打开帮助，`0` 退出。窄屏翻页时编号保持不变。[查看全部 30 个入口和键盘操作](docs/operations.md)
+首页直接输入 IP 就能排查误封。也可键入 `网站`、`Podman`、`AS31898` 搜索，用方向键选择并按回车。`?` 打开帮助，`0` 退出。窄屏翻页时编号保持不变。[查看全部 40 个入口和键盘操作](docs/operations.md)
 
 ## 只封 SSH，保留网站访问
 
@@ -44,13 +50,13 @@
 
 ## 更换 SSH 登录端口
 
-先在云安全组和其他防火墙放行新 TCP 端口，保留旧端口和当前连接。打开 `09 SSH 端口与信任 → 1 更换 SSH 端口`，输入新端口并核对预览。启用后有 120 秒用新端口独立登录，在新连接打开菜单，按 `C` 确认。新连接失败时，在原窗口按 `X` 撤销。
+先在云安全组和其他防火墙放行新 TCP 端口，保留旧端口和当前连接。打开 `11 端口与信任 → 1 更换 SSH 端口`，输入新端口并核对预览。启用后有 120 秒用新端口独立登录，在新连接打开菜单，按 `C` 确认。新连接失败时，在原窗口按 `X` 撤销。
 
 只处理默认 22 或此前通过本工具设置的端口。使用 SELinux、自定义监听配置、端口转发或外部防火墙时，先看[适用条件与恢复步骤](docs/operations.md#更换-ssh-端口)。工具不会自动修改密码、密钥或云端防火墙。
 
 ## 只对网站放宽规则
 
-1. 打开 `12 端口规则`。若已有规则，选择“按端口设置规则”。选“本机 TCP”，输入 `443`。
+1. 打开 `17 端口规则`。若已有规则，选择“按端口设置规则”。选“本机 TCP”，输入 `443`。
 2. 在来源列表中选择 AS31898 对应的编号，或输入 `AS31898`。已有其他例外时要一并选中。观察选项按回车保留。
 3. 核对预览中的入口、仍生效的来源和 SSH 影响。确认后输入 `y`。若出现倒计时，保留原会话，在新建的独立 SSH 连接中打开菜单，输入 `C` 核对并确认。HTTP/3 需要另外选择“本机 UDP”并设置 `443`。
 
@@ -62,11 +68,17 @@
 
 表格假设正在拦截，且没有管理地址或白名单例外。仅描述本机可见来源的新连接。其他防火墙、CDN、代理和上游网络仍可能影响访问。
 
+[查看八项防护功能的使用方法和恢复步骤](docs/protection.md)
+
+## 大名单部署
+
+全局手工黑白名单合计最多 **100 万条**，单份策略文件最多 64 MiB。单地址按段组织，修改一个地址无需整体替换。批量加载网段时 nft 可能短时占用大量内存。整机测试在 3 GiB 客机加载 100 万条、在 512 MiB 客机加载 10 万条。小内存主机应先验证自己的规则规模。[百万条测试和内存口径](docs/development.md#百万条规则测试)
+
 ## 进阶文档
 
 - [入口、来源与策略文件](docs/policy.md) 解释优先级、端口映射和预览摘要。
 - [日常操作](docs/operations.md) 涵盖封禁、加固、通知、历史和卸载。
 - [命令与状态](docs/reference.md) 说明核验范围、计数口径、日志与文件。
-- [构建、测试和 CI](docs/development.md) 区分原生架构、发行版容器与整机测试。[版本说明](docs/releases/v4.0.0.md)
+- [构建、测试和 CI](docs/development.md) 区分原生架构、发行版容器与整机测试。[版本说明](docs/releases/v5.0.0.md)
 
 面向 AMD64、ARM64 的 Debian、Ubuntu 和 openSUSE。实际可用性取决于内核、nftables、网络权限和对应平台测试结果。

@@ -80,11 +80,11 @@ size(24, 80)
 p = start()
 try:
     screen = read(home)
-    check_screen(screen, 24, 80, list(range(1, 31)))
-    assert "每日丢包" in screen and "30  卸载程序" in screen
+    check_screen(screen, 24, 80, list(range(1, 41)))
+    assert "每日丢包" in screen and "40  卸载程序" in screen
     print(screen)
-    for query, expected in [("Podman", "11  主机与容器范围"), ("误封", "08  解除封禁"),
-                            ("网站", "12  端口规则"), ("AS31898", "16  在线名单状态")]:
+    for query, expected in [("Podman", "16  转发范围"), ("误封", "08  解除封禁"),
+                            ("网站", "17  端口规则"), ("AS31898", "21  名单与重试")]:
         os.write(master, query.encode())
         result = read(home + query)
         assert "搜索结果" in result and expected in result, (query, result)
@@ -102,9 +102,18 @@ try:
     assert "入口对比" in direct and "未命中" in direct
     send("", home)
 
+    assert "场景" in send("29", "检测场景 > ")
+    assert "自动封禁" not in send("3", "处理方式 > ")
+    send("0", home)
+    assert "严格" in send("10", "期限策略 > ")
+    send("0", home)
+    assert "导出" in send("05", "事件操作 > ")
+    send("0", home)
+    assert "DROP4" in send("22", "或 DShield > ")
+    send("0", home)
     # Never use Enter as a shortcut for applying a change to every service.
     before = command("status")["generation"]
-    send("10", "名单 > ")
+    send("09", "名单 > ")
     send("1", "操作 > ")
     send("1", "适用范围，必须明确选择 > ")
     assert "请输入上面的编号" in send("", "适用范围，必须明确选择 > ")
@@ -116,7 +125,7 @@ try:
     assert "host/tcp/443" in diff and "策略摘要" not in diff and "192.0.2.10" in diff
     send("", home)
     assert command("status")["generation"] == before
-    send("12", "选择入口类型 > ")
+    send("17", "选择入口类型 > ")
     send("2", "对外端口 > ")
     send("443", "回车保留 > ")
     diff = send("1", "[y/N] > ")
@@ -163,37 +172,37 @@ try:
     assert command("check", "192.0.2.78", "--port", "22")["decision"] == "no-match"
     command("service", "host/tcp/22", "--remove", "--commit")
     send("", home)
-    send("23", "导出策略 > ")
+    send("31", "导出策略 > ")
     send("1", ".toml] > ")
     send("saved.toml", "回车返回首页 > ")
     assert Path("saved.toml").stat().st_mode & 0o777 == 0o600
     data = Path("saved.toml").read_bytes()
-    assert b"schema = 4" in data
+    assert b"schema = 5" in data
     send("", home)
-    send("23", "导出策略 > ")
+    send("31", "导出策略 > ")
     send("1", ".toml] > ")
     assert "未写入" in send("saved.toml", ".toml] > ")
     send("0", home)
     assert Path("saved.toml").read_bytes() == data
-    send("30", "回车取消 > ")
+    send("40", "回车取消 > ")
     send("", home)
 
     for cols, count in [(48, 20), (40, 10)]:
         size(24, cols)
         resized = read(home)
         check_screen(resized, 24, cols, list(range(1, count+1)))
-        for start_id in range(count+1, 31, count):
+        for start_id in range(count+1, 41, count):
             page = send("\x1b[6~", home, False)
-            check_screen(page, 24, cols, list(range(start_id, min(31, start_id+count))))
-        for _ in range((30-1)//count):
+            check_screen(page, 24, cols, list(range(start_id, min(41, start_id+count))))
+        for _ in range((40-1)//count):
             send("\x1b[5~", home, False)
     finish(p)
     size(24, 80)
     termios.tcflush(master, termios.TCIFLUSH)
     p = start("dumb", "--lang", "en")
     english = read("Select > ")
-    check_screen(english, 24, 80, list(range(1,31)))
-    assert "Health check" in english
+    check_screen(english, 24, 80, list(range(1,41)))
+    assert "Health" in english
     finish(p)
     print("PASS real PTY: sequential columns, 80/48/40 width, search, arrows, no silent global scope, timed and permanent bans, CIDR guard, safe export, terminal restore")
 finally:

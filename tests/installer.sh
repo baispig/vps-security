@@ -7,7 +7,7 @@ trap 'rm -f -- "$sandbox"/{elevated,seen,install.sh,trace,broken,vps-security-{x
 export sandbox TMPDIR="$sandbox"
 export revision=1111111111111111111111111111111111111111
 for a in x86_64 aarch64; do printf 'fixture %s' "$a" >"$sandbox/vps-security-$a-linux-musl";done
-bash scripts/prepare-installer.sh v4.0.1 "$revision" "$sandbox" "$sandbox/vps-security-x86_64-linux-musl"
+bash scripts/prepare-installer.sh v5.0.1 "$revision" "$sandbox" "$sandbox/vps-security-x86_64-linux-musl"
 script="$sandbox/install.sh"
 sudo(){ touch "$sandbox/elevated";return 1; }
 uname(){ case "$1" in -s) echo Linux;; -m) echo "$arch";; *) return 1;; esac; }
@@ -25,7 +25,7 @@ curl(){
     case "$1" in -o) dest=$2;shift;; esac
     shift
   done
-  [[ $1 == "https://github.com/baispig/vps-security/releases/download/v4.0.1/vps-security-$arch-linux-musl" ]]
+  [[ $1 == "https://github.com/baispig/vps-security/releases/download/v5.0.1/vps-security-$arch-linux-musl" ]]
   cp "$sandbox/vps-security-$arch-linux-musl" "$dest"
   if [[ $fault == hash ]]; then echo tampered >>"$dest"; fi
 }

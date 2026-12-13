@@ -17,7 +17,7 @@ ssh -o ControlMaster=no -o ControlPath=none user@host
 ## 显示已安装，防护未启用
 
 1. 确认系统时间、DNS、HTTPS 出站和 CA。查看 `sudo vps-security --json status` 的 `source_errors`、`retry`、`prefetched` 字段。
-2. 首装缺少必要来源时可以后台预取。即使预取成功，也需要重跑原安装命令并确认。若主动使用了离线模式，从菜单 18 预览启用默认来源。
+2. 首装缺少必要来源时可以后台预取。即使预取成功，也需要重跑原安装命令并确认。若主动使用了离线模式，从菜单 24 预览启用默认来源。
 3. 运行中部分来源失败时用 `sudo vps-security health` 查看来源和缓存年龄。DROP 同一地址族至少间隔一小时。全部失败时保留已加载的规则。覆盖变化需要[单独检查候选](policy.md)。
 
 ## 更换端口后无法建立新连接
@@ -52,7 +52,7 @@ sudo vps-security check 192.0.2.9 --udp --port 443 --compare
 sudo vps-security health
 sudo systemctl status vps-security-recovery.path vps-security-monitor.timer
 sudo journalctl -b -u vps-security-boot -u vps-security-recovery -u vps-security-monitor
-sudo nft list table inet vps_guard4
+sudo nft list table inet vps_guard5
 ```
 
 查看是否有其他防火墙服务重载、文件冲突、内核权限不足或磁盘写入失败。普通用户看到的过期快照不能代表当前状态。确认资源归属后可用 `sudo vps-security health --repair` 修复缺失表、派生索引或动态集合。受管静态内容被外部改写时，先从控制台查明并处理冲突。

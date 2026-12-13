@@ -90,7 +90,7 @@ impl Db {
             ensure!(!c.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table') AND (SELECT user_version FROM pragma_user_version)=0",[],|r|r.get::<_,bool>(0))?, "unknown database, refusing to initialize");
         } else {
             ensure!(
-                version == 4 && owner == 0x56505334,
+                version == 5 && owner == 0x56505335,
                 "unknown database owner or format"
             );
         }
@@ -98,7 +98,7 @@ impl Db {
             "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA journal_size_limit=4194304;
  PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF;",
         )?;
-        if version == 4 {
+        if version == 5 {
             return Ok(Self(c));
         }
         c.execute_batch("BEGIN IMMEDIATE;
@@ -115,8 +115,12 @@ impl Db {
  CREATE INDEX IF NOT EXISTS events_kind_time ON events(kind,at);
  CREATE INDEX IF NOT EXISTS events_time ON events(at);
  CREATE TABLE IF NOT EXISTS days(day TEXT PRIMARY KEY,drops INTEGER,observed INTEGER,failed INTEGER,accepted INTEGER,report TEXT);
+ CREATE TABLE IF NOT EXISTS incidents(id INTEGER PRIMARY KEY AUTOINCREMENT,started INTEGER NOT NULL,at INTEGER NOT NULL,level INTEGER NOT NULL,kind TEXT NOT NULL,subject TEXT NOT NULL,detail TEXT NOT NULL,hits INTEGER NOT NULL DEFAULT 1,closed INTEGER);
+ CREATE INDEX IF NOT EXISTS incident_recent ON incidents(at DESC,id DESC);
+ CREATE INDEX IF NOT EXISTS incident_group ON incidents(kind,subject,level,at DESC);
+ CREATE INDEX IF NOT EXISTS incident_open ON incidents(closed,level,at);
  CREATE TABLE IF NOT EXISTS queue(key TEXT PRIMARY KEY,body TEXT,created INTEGER,due INTEGER,attempt INTEGER);
- PRAGMA application_id=0x56505334; PRAGMA user_version=4; COMMIT;")?;
+ PRAGMA application_id=0x56505335; PRAGMA user_version=5; COMMIT;")?;
         Ok(Self(c))
     }
     pub fn get<T: DeserializeOwned>(&self, k: &str) -> Result<Option<T>> {
@@ -279,6 +283,7 @@ impl Db {
             self.archive_active()?;
             self.0.execute_batch(
                 "DELETE FROM kv WHERE key IN ('active','generation','head','mirror','dirty','receipt','sysctl-intent','counters','previous','cursor','last-repair','last-check','next-refresh','feed-retries','prefetched');
+                 DELETE FROM kv WHERE key IN ('baseline','inventory-cache','drift-key','last-health','last-feeds','feed-deltas','auth-backup');
                  DELETE FROM bans; DELETE FROM allowed; DELETE FROM penalties; DELETE FROM queue;"
             )?;
             Ok(())
@@ -315,8 +320,29 @@ impl Db {
             {
                 self.del("feed-retries")?;
             }
+            if let Some(before) = self.get::<ssh_auth::Options>("auth-intent")? {
+                self.set("auth-backup", &before)?;
+                self.del("auth-intent")?;
+            }
+            if let Some(delta) = self.get::<Value>("delta-intent")? {
+                let mut merged = self
+                    .get::<Value>("feed-deltas")?
+                    .unwrap_or_else(|| json!({}));
+                let map = merged.as_object_mut().context("bad source report")?;
+                map.retain(|k, _| s.feeds.contains_key(k));
+                map.extend(delta.as_object().context("source delta")?.clone());
+                self.set("feed-deltas", &merged)?;
+                self.del("delta-intent")?;
+            }
             self.del("pending-clock")?;
             self.del("pending")?;
+            incidents::emit(
+                self,
+                1,
+                "policy",
+                &s.generation.to_string(),
+                "策略已核验并提交",
+            )?;
             self.set("receipt", &(s.generation, "committed", now()))
         })
     }
@@ -328,6 +354,23 @@ impl Db {
             self.set("mirror", &(s.generation, hash(&data)))?;
             self.index(s, true)
         })
+    }
+    pub fn mirror_matches(&self, s: &State) -> Result<bool> {
+        let (generation, digest): (u64, String) =
+            self.get("mirror")?.context("missing mirror pointer")?;
+        if generation != s.generation {
+            return Ok(false);
+        }
+        let mut hash = Sha256::new();
+        std::io::copy(&mut fs::File::open(slot(generation))?, &mut hash)?;
+        if format!("{:x}", hash.finalize_reset()) != digest {
+            return Ok(false);
+        }
+        let mut writer = std::io::BufWriter::new(&mut hash);
+        serde_json::to_writer(&mut writer, s)?;
+        writer.flush()?;
+        drop(writer);
+        Ok(format!("{:x}", hash.finalize()) == digest)
     }
     pub fn mirror_data(&self) -> Result<Vec<u8>> {
         let (g, h): (u64, String) = self.get("mirror")?.context("missing mirror pointer")?;
@@ -412,11 +455,6 @@ impl Db {
             |r| r.get(0),
         )?)
     }
-    pub fn events(&self) -> Result<Value> {
-        let mut q=self.0.prepare("SELECT at,kind,origin,seconds FROM events WHERE kind NOT IN ('failed','accepted') ORDER BY id DESC LIMIT 100")?;
-        let rows=q.query_map([],|r|Ok(json!({"time":r.get::<_,i64>(0)?,"event":r.get::<_,String>(1)?,"source":r.get::<_,String>(2)?,"seconds":r.get::<_,i64>(3)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(json!(rows))
-    }
     pub fn clean(&self) -> Result<()> {
         self.0.execute(
             "DELETE FROM cursors WHERE at<? OR rowid <= (SELECT max(rowid)-50000 FROM cursors)",
@@ -424,9 +462,13 @@ impl Db {
         )?;
         self.0.execute("DELETE FROM bans WHERE until<=?", [now()])?;
         self.0
-            .execute("DELETE FROM penalties WHERE at<?", [now() - 31 * 86400])?;
+            .execute("DELETE FROM penalties WHERE at<?", [now() - 90 * 86400])?;
         self.0.execute(
             "DELETE FROM events WHERE at<? OR id <= (SELECT max(id)-50000 FROM events)",
+            [now() - 31 * 86400],
+        )?;
+        self.0.execute(
+            "DELETE FROM incidents WHERE at<? OR id <= (SELECT max(id)-50000 FROM incidents)",
             [now() - 31 * 86400],
         )?;
         self.0.execute_batch("DELETE FROM days WHERE day NOT IN (SELECT day FROM days ORDER BY day DESC LIMIT 31);PRAGMA wal_checkpoint(PASSIVE);")?;
@@ -434,6 +476,14 @@ impl Db {
     }
     pub fn alert(&self, key: &str, text: &str) -> Result<()> {
         if !Path::new(TOKEN).exists() {
+            return Ok(());
+        }
+        let level = match key {
+            "test" | "daily" | "recovery" => 4,
+            "health" | "ban" | "drift" => 3,
+            _ => 2,
+        };
+        if level < incidents::minimum(self)? {
             return Ok(());
         }
         let last = self.get::<i64>(&format!("sent-{key}"))?.unwrap_or_default();

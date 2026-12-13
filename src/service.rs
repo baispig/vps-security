@@ -2,7 +2,7 @@ use crate::*;
 const BIN: &str = "/usr/local/sbin/vps-security";
 const OLD: &str = "/usr/local/sbin/.vps-security.previous";
 const UNIT: &str = "/etc/systemd/system";
-const MARK: &str = "# VPS Security 4 managed unit\n";
+const MARK: &str = "# VPS Security 5 managed unit\n";
 const ENABLED: [&str; 5] = [
     "boot.service",
     "recovery.path",
@@ -35,7 +35,7 @@ fn units() -> Vec<(String, String)> {
         let ordering = if boot {
             "DefaultDependencies=no\nWants=network-pre.target\nBefore=network-pre.target shutdown.target\nConflicts=shutdown.target\n"
         } else if name == "recovery" {
-            "StartLimitIntervalSec=0\nConditionPathExists=/var/lib/vps-security-v4/recover\n"
+            "StartLimitIntervalSec=0\nConditionPathExists=/var/lib/vps-security-v5/recover\n"
         } else {
             ""
         };
@@ -54,7 +54,9 @@ fn units() -> Vec<(String, String)> {
         } else {
             ""
         };
-        let caps = if network.is_empty() {
+        let caps = if name == "monitor" {
+            "CAP_NET_ADMIN CAP_SETUID CAP_SETGID CAP_DAC_READ_SEARCH"
+        } else if network.is_empty() {
             "CAP_NET_ADMIN"
         } else {
             "CAP_NET_ADMIN CAP_SETUID CAP_SETGID"
@@ -65,7 +67,7 @@ fn units() -> Vec<(String, String)> {
             "yes"
         };
         let runtime = if name == "monitor" {
-            "RuntimeDirectory=vps-security-v4\nRuntimeDirectoryMode=0755\nRuntimeDirectoryPreserve=yes\n"
+            "RuntimeDirectory=vps-security-v5\nRuntimeDirectoryMode=0755\nRuntimeDirectoryPreserve=yes\n"
         } else {
             ""
         };
@@ -354,7 +356,7 @@ pub fn uninstall(db: &Db, purge: bool) -> Result<Value> {
     db.del("previous-units")?;
     db.del("maintenance")?;
     db.del("binary")?;
-    let _ = fs::remove_file("/run/vps-security-v4/status.json");
+    let _ = fs::remove_file("/run/vps-security-v5/status.json");
     if purge {
         for name in [
             "state.db",

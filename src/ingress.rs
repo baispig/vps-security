@@ -143,6 +143,7 @@ pub enum Test {
     Block,
     Manual,
     LocalBlock(usize),
+    CountFeed(usize),
     Feed(usize),
     Guard,
     Rate,
@@ -173,6 +174,11 @@ impl PathPolicy {
         }
         for (i, name) in p.sources().iter().enumerate() {
             if !rule.is_some_and(|r| r.skip.contains(name)) {
+                tests.push(Test::CountFeed(i));
+            }
+        }
+        for (i, name) in p.sources().iter().enumerate() {
+            if !rule.is_some_and(|r| r.skip.contains(name)) && !p.watch_sources.contains(name) {
                 tests.push(Test::Feed(i));
             }
         }
@@ -239,10 +245,20 @@ pub fn explain(s: &State, bans: &[Ban], ip: IpAddr, entry: Entry) -> Value {
         })
         .partition(|name| !rule.is_some_and(|r| r.skip.contains(name)));
     let admin = entry.ssh(p) && p.admin == Some(ip);
+    let watched = matched
+        .iter()
+        .copied()
+        .filter(|k| p.watch_sources.contains(k))
+        .collect::<Vec<_>>();
     let (decision, reason) = if !covered {
         ("outside-scope", "unmanaged")
     } else if admin {
         ("exempt", "ssh-admin")
+    } else if entry.ssh(p)
+        && !p.ssh_allow.is_empty()
+        && !p.ssh_allow.iter().any(|n| n.contains(&ip))
+    {
+        ("block", "ssh-allow")
     } else {
         path.tests
             .iter()
@@ -261,7 +277,11 @@ pub fn explain(s: &State, bans: &[Ban], ip: IpAddr, entry: Entry) -> Value {
                 Test::Rate if entry.ssh(p) => Some(("rate-limited", "conditional")),
                 _ => None,
             })
-            .unwrap_or(("no-match", "none"))
+            .unwrap_or_else(|| {
+                watched
+                    .first()
+                    .map_or(("no-match", "none"), |name| ("observe", name.as_str()))
+            })
     };
     let action = match decision {
         "block" | "ssh-ban" if path.observe => "observe",
@@ -270,7 +290,7 @@ pub fn explain(s: &State, bans: &[Ban], ip: IpAddr, entry: Entry) -> Value {
         _ => decision,
     };
     json!({"decision":decision,"reason":reason,"policy_action":action,"source":ip,"entry":entry,
-        "matching_feeds":matched,"excluded_feeds":excluded,"observe":path.observe,"covered":covered,
+        "matching_feeds":matched,"observed_feeds":watched,"excluded_feeds":excluded,"observe":path.observe,"covered":covered,
         "forward":entry.forward,"port":entry.port,"protocol":entry.proto(),"matching_block":block,
         "matching_allow":allow,"service_allow":local_allow,"service_block":local_block,
         "management_exemption":admin,"active_entries":active,"generation":s.generation})

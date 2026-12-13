@@ -53,6 +53,20 @@ pub fn change(db: &Db, b: &Ban) -> Result<()> {
     }
     db.tx(|| {
         db.del("dirty")?;
+        let active = b.until > now();
+        incidents::emit(
+            db,
+            if active && b.kind == "auto" { 3 } else { 1 },
+            if active { &b.kind } else { "removed" },
+            &b.network.to_string(),
+            &if b.permanent() {
+                "永久 SSH 自动封禁".into()
+            } else if active {
+                format!("限时条目 {} 秒", b.until - now())
+            } else {
+                "解除限时或自动规则".into()
+            },
+        )?;
         db.event(
             now(),
             if b.until > now() { &b.kind } else { "removed" },
@@ -97,42 +111,6 @@ pub fn manual(db: &Db, kind: &str, ip: IpAddr, ttl: Option<i64>, preview: bool) 
         },
     )
 }
-fn penalty(times: i64) -> i64 {
-    [3600, 21600, 86400, 604800, 2592000][times.clamp(0, 4) as usize]
-}
-pub(crate) fn decide(db: &Db, p: &Policy, ip: IpAddr, at: i64) -> Result<Option<Ban>> {
-    if !p.guard
-        || now() - at > 600
-        || p.services
-            .iter()
-            .any(|r| r.entry.ssh(p) && (r.observe || r.allow.iter().any(|n| n.contains(&ip))))
-    {
-        return Ok(None);
-    }
-    let network = p.scope(ip);
-    if p.trusted(ip) || db.whitelisted(ip)? || db.matches("trust", ip)? || db.matches("auto", ip)? {
-        return Ok(None);
-    }
-    let key = network.to_string();
-    let last: i64 = db.0.query_row(
-        "SELECT coalesce(max(at),0) FROM penalties WHERE origin=?",
-        [&key],
-        |r| r.get(0),
-    )?;
-    if db.count("failed", &key, (at - 600).max(last + 1))? < 5 {
-        return Ok(None);
-    }
-    let times: i64 = db.0.query_row(
-        "SELECT count(*) FROM penalties WHERE origin=? AND at>=?",
-        params![key, at - 31 * 86400],
-        |r| r.get(0),
-    )?;
-    Ok(Some(Ban {
-        kind: "auto".into(),
-        network,
-        until: now() + penalty(times),
-    }))
-}
 fn process(db: &Db, v: Value) -> Result<()> {
     let Some((success, ip)) = login(&v) else {
         return Ok(());
@@ -159,35 +137,25 @@ fn process(db: &Db, v: Value) -> Result<()> {
     }
     let policy = db.head()?.policy;
     let p = &policy;
+    let key = p.scope(ip).to_string();
+    let first = success && incidents::last_success(db, &key)?.is_none();
     let fresh=db.tx(||{
  if db.0.execute("INSERT OR IGNORE INTO cursors VALUES(?,?)",params![cursor,stamp])?==0{return Ok(false)}
  db.set("cursor",cursor)?;
  db.event(stamp,if success{"accepted"}else{"failed"},&p.scope(ip).to_string(),0)?;
+ incidents::emit(db,1,if success{"accepted"}else{"failed"},&key,if success{"SSH 认证成功"}else{"SSH 认证失败"})?;
  db.0.execute("INSERT INTO days VALUES(?,0,0,?,?,NULL) ON CONFLICT(day) DO UPDATE SET failed=failed+excluded.failed,accepted=accepted+excluded.accepted",params![day,!success,success])?;
  Ok(true)})?;
-    if !fresh || success {
+    if !fresh {
         return Ok(());
     }
-    if let Some(b) = decide(db, p, ip, stamp)? {
-        if !p.observe {
-            change(db, &b)?;
-        }
-        db.alert(
-            "ban",
-            if p.observe {
-                "SSH observation threshold reached"
-            } else {
-                "SSH automatic ban applied"
-            },
-        )?;
+    if success {
+        return defense::success(db, p, &key, first, stamp);
     }
-    let repeated: i64 = db.0.query_row(
-        "SELECT count(*) FROM (SELECT 1 FROM events WHERE kind='failed' AND at>? LIMIT 10)",
-        [now() - 300],
-        |r| r.get(0),
-    )?;
-    if repeated >= 10 {
-        db.alert("ssh", "10+ failed SSH authentications in five minutes")?;
+    if let Some(decision) = defense::detect(db, p, ip, stamp)?
+        && !decision.simulate
+    {
+        change(db, &decision.ban)?;
     }
     Ok(())
 }
@@ -259,18 +227,14 @@ mod tests {
         let key = p.scope(ip).to_string();
         for t in 1..=5 {
             db.event(now(), "failed", &key, 0)?;
-            assert_eq!(decide(&db, &p, ip, now())?.is_some(), t == 5);
+            assert_eq!(defense::detect(&db, &p, ip, now())?.is_some(), t == 5);
         }
         db.save_ban(&Ban {
             kind: "trust".into(),
             network: p.scope(ip),
             until: now() + 60,
         })?;
-        assert!(decide(&db, &p, ip, now())?.is_none());
-        assert_eq!(
-            (0..6).map(penalty).collect::<Vec<_>>(),
-            [3600, 21600, 86400, 604800, 2592000, 2592000]
-        );
+        assert!(defense::detect(&db, &p, ip, now())?.is_none());
         Ok(())
     }
 }

@@ -11,15 +11,18 @@ use std::{
     process::Command,
 };
 mod config;
+mod containers;
 mod db;
 mod firewall;
+mod intel;
 mod model;
 mod netlink;
+mod ssh_auth;
 use db::Db;
 use model::*;
-const ROOT: &str = "/var/lib/vps-security-v4";
-const TOKEN: &str = "/etc/vps-security-v4/telegram.json";
-const SYSCTL: &str = "/etc/sysctl.d/94-vps-security-v4.conf";
+const ROOT: &str = "/var/lib/vps-security-v5";
+const TOKEN: &str = "/etc/vps-security-v5/telegram.json";
+const SYSCTL: &str = "/etc/sysctl.d/94-vps-security-v5.conf";
 fn now() -> i64 {
     time::OffsetDateTime::now_utc().unix_timestamp()
 }
@@ -93,7 +96,7 @@ mod kernel_tests {
                 until: now() + 60,
             };
             firewall::timed(&b, false)?;
-            let data = capture("nft", &["list", "table", "inet", "vps_guard4"]).unwrap();
+            let data = capture("nft", &["list", "table", "inet", "vps_guard5"]).unwrap();
             assert!(data.contains(addr), "{data}");
             assert_eq!(firewall::status(&s)?, "enforce");
             b.until += 300;
@@ -101,6 +104,17 @@ mod kernel_tests {
             b.until = 0;
             firewall::timed(&b, true)?;
         }
+        let mut permanent = Ban {
+            kind: "auto".into(),
+            network: net("192.0.2.127")?,
+            until: i64::MAX,
+        };
+        firewall::timed(&permanent, false)?;
+        assert!(firewall::timed_matches(&[permanent.clone()])?);
+        firewall::apply(&mut s, &[permanent.clone()])?;
+        assert!(firewall::timed_matches(&[permanent.clone()])?);
+        permanent.until = 0;
+        firewall::timed(&permanent, true)?;
         let old = s.clone();
         s.policy.allow = vec![net("192.0.2.6")?];
         firewall::patch(&old, &mut s)?;
@@ -114,13 +128,15 @@ mod kernel_tests {
             for _ in 0..4 {
                 db.event(at, "failed", &scope.to_string(), 0)?;
             }
-            assert!(guard::decide(&db, &s.policy, ip, at)?.is_none());
+            assert!(defense::detect(&db, &s.policy, ip, at)?.is_none());
             db.event(at, "failed", &scope.to_string(), 0)?;
-            let ban = guard::decide(&db, &s.policy, ip, at)?.context("missing SSH ban")?;
+            let ban = defense::detect(&db, &s.policy, ip, at)?
+                .context("missing SSH ban")?
+                .ban;
             assert_eq!(ban.network, scope);
             guard::change(&db, &ban)?;
             assert!(firewall::timed_matches(&db.bans()?)?);
-            assert!(guard::decide(&db, &s.policy, ip, at)?.is_none());
+            assert!(defense::detect(&db, &s.policy, ip, at)?.is_none());
             guard::change(&db, &Ban { until: 0, ..ban })?;
             assert!(firewall::timed_matches(&db.bans()?)?);
         }
@@ -128,10 +144,13 @@ mod kernel_tests {
         Ok(())
     }
 }
+mod defense;
 mod feeds;
 mod guard;
 mod host;
+mod incidents;
 mod ingress;
+mod integrity;
 mod menu;
 mod monitor;
 mod policy;
@@ -335,10 +354,65 @@ enum Action {
         #[arg(long)]
         revoke: bool,
     },
-    /// 查看限时名单 / List temporary entries
+    /// 查看临时规则及自动封禁 / List timed rules and automatic bans
     Bans,
-    /// 查看 SSH 事件 / View SSH events
-    Events,
+    /// 筛选、审阅或导出安全事件 / Filter, review or export incidents
+    Events(incidents::Filter),
+    /// 查看容器映射或预览保护 / Inspect published ports or preview DNAT coverage
+    Containers {
+        #[arg(value_parser=["docker","podman"])]
+        engine: Option<String>,
+        #[arg(long, requires = "engine")]
+        protect: bool,
+        #[arg(long,requires_all=["protect","digest"])]
+        commit: bool,
+        #[arg(long, requires = "commit")]
+        digest: Option<String>,
+    },
+    /// 管理在线来源 / Show feeds or select off, observe, block
+    Sources {
+        name: Option<String>,
+        #[arg(requires = "name")]
+        mode: Option<String>,
+        #[arg(long,requires_all=["mode","digest"])]
+        commit: bool,
+        #[arg(long, requires = "commit")]
+        digest: Option<String>,
+        #[arg(long)]
+        accept_dshield: bool,
+    },
+    /// 查看 SSH 授权公钥指纹 / Inspect authorized SSH keys
+    Keys,
+    /// 登录加固 / SSH access settings
+    SshAccess {
+        #[arg(default_value = "status",value_parser=["status","keys","no-root","idle","restore","reset"])]
+        action: String,
+        minutes: Option<u16>,
+        #[arg(long)]
+        commit: bool,
+        #[arg(long, requires = "commit")]
+        digest: Option<String>,
+    },
+    /// 管理 SSH 来源 / List, set CSV networks, or clear with none
+    SshAllow {
+        networks: Option<String>,
+        #[arg(long)]
+        commit: bool,
+        #[arg(long, requires = "commit")]
+        digest: Option<String>,
+    },
+    /// 检测场景与封禁期限 / Behavior and escalation
+    Defense {
+        key: Option<String>,
+        value: Option<String>,
+        #[arg(long)]
+        commit: bool,
+        #[arg(long)]
+        digest: Option<String>,
+    },
+    /// Telegram severity threshold
+    Notify { level: String },
+
     /// 按入口设置来源和局部名单，默认预览。无参数列出全部入口
     Service {
         /// host/tcp/443 或 dnat/udp/53
@@ -384,6 +458,17 @@ enum Action {
     Audit {
         #[arg(long)]
         record: bool,
+        #[arg(long, requires = "record")]
+        digest: Option<String>,
+    },
+    /// 审核、导出、校验文件基线
+    Baseline {
+        #[arg(long, conflicts_with = "verify")]
+        export: Option<String>,
+        #[arg(long, requires = "sha256")]
+        verify: Option<String>,
+        #[arg(long, requires = "verify")]
+        sha256: Option<String>,
     },
     /// 查看统计日报 / Show daily report
     Report {
@@ -394,7 +479,7 @@ enum Action {
     Telegram { action: String },
     /// 打开交互菜单 / Open dashboard
     Menu,
-    /// 免登录检查或升级稳定版 / Update to stable v4
+    /// 免登录检查或升级稳定版 / Update to stable v5
     Update {
         version: Option<String>,
         #[arg(long, help = "只检查是否有更新")]
@@ -524,8 +609,12 @@ fn summary(db: &Db) -> Result<Value> {
     let s = &h.policy;
     let firewall = firewall::structure(&h)?;
     let mut counts = serde_json::Map::new();
+    let mut source_hits = json!({});
     let (drops, obs) = if matches!(firewall, "enforce" | "observe") {
         let map = netlink::packet_counts()?;
+        for (i, name) in s.sources().iter().enumerate() {
+            source_hits[name] = json!(map.get(&format!("feed_hits_{i}")));
+        }
         for (entry, path) in ingress::profiles(s) {
             let n = map
                 .get(&format!("count_{}", path.id))
@@ -571,6 +660,9 @@ fn summary(db: &Db) -> Result<Value> {
     if pending.is_some() {
         view["phase"] = json!("candidate; SSH decisions queued until confirmation")
     }
+    view["source_hits"] = source_hits;
+    view["watch_sources"] = json!(s.watch_sources);
+    view["open_24h"] = json!(incidents::totals(db)?);
     Ok(view)
 }
 fn diagnose(db: &Db, ip: IpAddr, entry: ingress::Entry, compare: bool) -> Result<Value> {
@@ -813,6 +905,7 @@ fn execute(db: &Db, act: Action, language: &str) -> Result<Value> {
             let mut p = old.policy.clone();
             p.asns.push(31898);
             p.drop_feed = true;
+            p.disabled_drop.clear();
             edit_policy(db, old, p, commit, false, digest)
         }
         List {
@@ -959,7 +1052,66 @@ fn execute(db: &Db, act: Action, language: &str) -> Result<Value> {
             Ok(doc)
         }
         Bans => Ok(json!(db.bans()?)),
-        Events => db.events(),
+        Events(filter) => incidents::query(db, filter),
+        Containers {
+            engine,
+            protect,
+            commit,
+            digest,
+        } => containers::run(db, engine, protect, commit, digest),
+        Sources {
+            name,
+            mode,
+            commit,
+            digest,
+            accept_dshield,
+        } => intel::run(db, name, mode, commit, digest, accept_dshield),
+        Keys => Ok(integrity::keys(&host::inventory(None))),
+        SshAccess {
+            action,
+            minutes,
+            commit,
+            digest,
+        } => ssh_auth::run(db, action, minutes, commit, digest),
+        SshAllow {
+            networks,
+            commit,
+            digest,
+        } => {
+            let old = db.state()?;
+            let mut p = old.policy.clone();
+            let Some(raw) = networks else {
+                return Ok(json!({"ssh_allow":p.ssh_allow,"management":p.admin}));
+            };
+            p.ssh_allow = if raw == "none" {
+                vec![]
+            } else {
+                raw.split(',')
+                    .map(|n| net(n.trim()))
+                    .collect::<Result<Vec<_>>>()?
+            };
+            edit_policy(db, old, p, commit, false, digest)
+        }
+        Defense {
+            key,
+            value,
+            commit,
+            digest,
+        } => {
+            let old = db.state()?;
+            let mut p = old.policy.clone();
+            let Some(key) = key else {
+                return Ok(json!({"defense":p.defense,"guard":p.guard}));
+            };
+            defense::configured(&mut p, &key, value.as_deref().unwrap_or(""))?;
+            edit_policy(db, old, p, commit, false, digest)
+        }
+        Notify { level } => {
+            let n = incidents::severity(&level)?;
+            let _lock = db::named_lock("notifications")?;
+            db.set("notify-minimum", &n)?;
+            Ok(json!({"notification_level":level}))
+        }
         Check {
             ip,
             port,
@@ -1015,7 +1167,12 @@ fn execute(db: &Db, act: Action, language: &str) -> Result<Value> {
         Status => summary(db),
         Health { repair } => policy::health(db, repair, false),
         Score => host::score(db),
-        Audit { record } => host::audit(db, record),
+        Audit { record, digest } => host::audit(db, record, digest),
+        Baseline {
+            export,
+            verify,
+            sha256,
+        } => integrity::baseline(db, export, verify, sha256),
         Report { date } => {
             if date.is_none() {
                 let _l = db::lock()?;
@@ -1051,14 +1208,14 @@ fn execute(db: &Db, act: Action, language: &str) -> Result<Value> {
                 }
                 fs::DirBuilder::new()
                     .recursive(true)
-                    .create("/run/vps-security-v4")?;
+                    .create("/run/vps-security-v5")?;
                 atomic(
-                    "/run/vps-security-v4/status.json",
+                    "/run/vps-security-v5/status.json",
                     &serde_json::to_vec(&s)?,
                     0o644,
                 )?;
                 fs::set_permissions(
-                    "/run/vps-security-v4/status.json",
+                    "/run/vps-security-v5/status.json",
                     fs::Permissions::from_mode(0o644),
                 )?;
             }
@@ -1083,7 +1240,7 @@ fn entry() -> Result<()> {
     if unsafe { libc::geteuid() } != 0 {
         if matches!(act, Action::Status) {
             let mut summary: Value = serde_json::from_slice(
-                &fs::read("/run/vps-security-v4/status.json").context("no status snapshot yet")?,
+                &fs::read("/run/vps-security-v5/status.json").context("no status snapshot yet")?,
             )?;
             let stale = summary["boot_id"] != policy::boot()?
                 || !summary["sampled_at"]

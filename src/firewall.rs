@@ -3,7 +3,7 @@ use std::{
     io::Write,
     process::{Command, Stdio},
 };
-pub const TABLE: &str = "vps_guard4";
+pub const TABLE: &str = "vps_guard5";
 fn submit(data: &str, check: bool) -> Result<()> {
     let mut cmd = Command::new("nft");
     if check {
@@ -39,7 +39,7 @@ fn own() -> Result<()> {
 pub fn remove() -> Result<()> {
     if exists()? {
         own()?;
-        commit("delete table inet vps_guard4\n")?
+        commit("delete table inet vps_guard5\n")?
     }
     Ok(())
 }
@@ -65,26 +65,103 @@ pub fn structure(s: &db::Head) -> Result<&'static str> {
 pub fn counters() -> Result<(i64, i64)> {
     netlink::counters()
 }
+// Large multipart dumps repeatedly traverse earlier elements on some
+// kernels. Freeze sorted boundaries for a generation, including point edits.
+// They are internal kernel layout, never user-supplied policy or CLI options.
+pub const PART: usize = 65_536;
+fn layout(s: &State) -> std::collections::BTreeMap<String, Vec<IpAddr>> {
+    let mut layout = std::collections::BTreeMap::new();
+    for (name, entries) in groups(s).into_iter().take(4) {
+        let size = if name.ends_with("ip") { PART } else { PART / 2 };
+        if entries.len() <= size {
+            continue;
+        }
+        let nets = members(&name, entries);
+        for v in [4, 6] {
+            let mut ips = nets
+                .iter()
+                .filter(|n| n.addr().is_ipv4() == (v == 4))
+                .map(IpNet::addr)
+                .collect::<Vec<_>>();
+            if ips.len() > size {
+                ips.sort_unstable();
+                layout.insert(
+                    format!("{name}{v}"),
+                    ips.into_iter().step_by(size).skip(1).collect(),
+                );
+            }
+        }
+    }
+    layout
+}
+fn physical(key: &str, i: usize) -> String {
+    if i == 0 {
+        key.into()
+    } else {
+        format!("{key}_{i}")
+    }
+}
+pub fn point_set(s: &State, name: &str, ip: IpAddr) -> String {
+    let key = format!("{name}ip{}", if ip.is_ipv4() { 4 } else { 6 });
+    physical(
+        &key,
+        s.partitions
+            .get(&key)
+            .map_or(0, |b| b.partition_point(|a| *a <= ip)),
+    )
+}
+fn partitions<'a>(s: &State, key: &str, nets: &'a [IpNet], v: u8) -> Vec<(String, &'a [IpNet])> {
+    let boundaries = s.partitions.get(key).map_or(&[][..], Vec::as_slice);
+    // Normalized policies are sorted by address. Reuse sub-slices instead of
+    // allocating a second copy of a million addresses on every inspection.
+    let (four, six) = nets.split_at(nets.partition_point(|n| n.addr().is_ipv4()));
+    let mut rest = if v == 4 { four } else { six };
+    let mut out = Vec::with_capacity(boundaries.len() + 1);
+    for (i, addr) in boundaries.iter().enumerate() {
+        let (part, tail) = rest.split_at(rest.partition_point(|n| n.addr() < *addr));
+        out.push((physical(key, i), part));
+        rest = tail;
+    }
+    out.push((physical(key, boundaries.len()), rest));
+    out
+}
 fn static_sets(s: &State) -> String {
     let mut rules = String::new();
     for (name, entries) in groups(s) {
         let nets = members(&name, entries);
-        for ver in [4, 6] {
-            let set = format!("{name}{ver}");
-            let items: Vec<_> = nets
-                .iter()
-                .filter(|n| n.addr().is_ipv4() == (ver == 4))
-                .map(|n| {
-                    if name.ends_with("ip") {
-                        n.addr().to_string()
-                    } else {
-                        n.to_string()
-                    }
-                })
-                .collect();
-            for part in items.chunks(2048) {
-                rules += &format!("add element inet {TABLE} {set} {{ {} }}\n", part.join(", "));
+        for v in [4, 6] {
+            for (set, items) in partitions(s, &format!("{name}{v}"), &nets, v) {
+                for part in items.chunks(2048) {
+                    rules += &format!(
+                        "add element inet {TABLE} {set} {{ {} }}\n",
+                        part.iter()
+                            .map(|n| key_text(n, &name))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    );
+                }
             }
+        }
+    }
+    rules
+}
+fn lookup(s: &State, name: &str, action: &str) -> String {
+    let mut rules = String::new();
+    for (v, proto) in [(4, "ip"), (6, "ip6")] {
+        let key = format!("{name}{v}");
+        let boundaries = s.partitions.get(&key).map_or(&[][..], Vec::as_slice);
+        for i in 0..=boundaries.len() {
+            // Single address ranges cannot overlap. Check address bounds
+            // before the hash lookup. Interval sets may span a boundary.
+            if name.ends_with("ip") {
+                if i > 0 {
+                    rules += &format!("{proto} saddr >= {} ", boundaries[i - 1]);
+                }
+                if i < boundaries.len() {
+                    rules += &format!("{proto} saddr < {} ", boundaries[i]);
+                }
+            }
+            rules += &format!("{proto} saddr @{} {action}\n", physical(&key, i));
         }
     }
     rules
@@ -107,6 +184,13 @@ fn key(b: &Ban) -> String {
     }
 }
 fn insert(b: &Ban) -> Result<String> {
+    if b.permanent() {
+        return Ok(format!(
+            "add element inet {TABLE} {} {{ {} }}\n",
+            dynamic_set(b)?,
+            key(b)
+        ));
+    }
     let ttl = (b.until - now()).clamp(1, 2592000);
     Ok(format!(
         "add element inet {TABLE} {} {{ {} timeout {ttl}s }}\n",
@@ -133,9 +217,9 @@ fn render(s: &State, bans: &[Ban], replace: bool, previous: Option<u16>) -> Resu
     s.valid()?;
     let mut t = String::new();
     if replace {
-        t += "delete table inet vps_guard4\n";
+        t += "delete table inet vps_guard5\n";
     }
-    t += "create table inet vps_guard4\ntable inet vps_guard4 {\nchain managed_by_vps_security { }\ncounter dropped { }\ncounter observed { }\n";
+    t += "create table inet vps_guard5\ntable inet vps_guard5 {\nchain managed_by_vps_security { }\ncounter dropped { }\ncounter observed { }\n";
     for v in [4, 6] {
         for name in ["blockip", "allowip"] {
             t += &format!("set {name}{v} {{ type ipv{v}_addr; }}\n");
@@ -151,6 +235,26 @@ fn render(s: &State, bans: &[Ban], replace: bool, previous: Option<u16>) -> Resu
             t += &format!("set {name}{v} {{ type ipv{v}_addr; flags {flags}; }}\n")
         }
     }
+    for (key, bounds) in &s.partitions {
+        let v = if key.ends_with('4') { 4 } else { 6 };
+        ensure!(
+            matches!(
+                key.trim_end_matches(['4', '6']),
+                "block" | "allow" | "blockip" | "allowip"
+            ) && key.ends_with(['4', '6'])
+                && bounds.windows(2).all(|w| w[0] < w[1])
+                && bounds.iter().all(|a| a.is_ipv4() == (v == 4)),
+            "invalid partition"
+        );
+        let flags = if key.contains("ip") {
+            ""
+        } else {
+            "flags interval;"
+        };
+        for i in 1..=bounds.len() {
+            t += &format!("set {} {{ type ipv{v}_addr; {flags} }}\n", physical(key, i));
+        }
+    }
     t += "set auto6net { type ipv6_addr; flags interval,timeout; }\n";
     for (name, _) in groups(s).into_iter().skip(4) {
         for v in [4, 6] {
@@ -163,6 +267,9 @@ fn render(s: &State, bans: &[Ban], replace: bool, previous: Option<u16>) -> Resu
         || p.ssh_port.to_string(),
         |n| format!("{{ {n}, {} }}", p.ssh_port),
     );
+    for i in 0..p.sources().len() {
+        t += &format!("counter feed_hits_{i} {{ }}\n");
+    }
     for (_, path) in ingress::profiles(p) {
         use ingress::Test;
         let id = &path.id;
@@ -174,9 +281,7 @@ fn render(s: &State, bans: &[Ban], replace: bool, previous: Option<u16>) -> Resu
         let hit = format!("counter name count_{id} counter name {total} {verdict}");
         t += &format!("counter count_{id} {{ }}\nchain {id} {{\n");
         for test in path.tests {
-            let pair = |name: &str, action: &str| {
-                format!("ip saddr @{name}4 {action}\nip6 saddr @{name}6 {action}\n")
-            };
+            let pair = |name: &str, action: &str| lookup(s, name, action);
             match test {
                 Test::Allow => {
                     t += &pair("allow", "return");
@@ -189,6 +294,9 @@ fn render(s: &State, bans: &[Ban], replace: bool, previous: Option<u16>) -> Resu
                 }
                 Test::Manual => t += &pair("manual", &hit),
                 Test::LocalBlock(i) => t += &pair(&format!("deny{i}_"), &hit),
+                Test::CountFeed(i) => {
+                    t += &pair(&format!("feed{i}_"), &format!("counter name feed_hits_{i}"))
+                }
                 Test::Feed(i) => t += &pair(&format!("feed{i}_"), &hit),
                 Test::Guard => {
                     t += &format!("tcp dport {port} ip saddr != @trust4 ip saddr @auto4 {hit}\n");
@@ -214,6 +322,32 @@ fn render(s: &State, bans: &[Ban], replace: bool, previous: Option<u16>) -> Resu
         let proto = if ip.is_ipv4() { "ip" } else { "ip6" };
         t += &format!("{proto} saddr {ip} tcp dport {port} return\n");
     }
+    if !p.ssh_allow.is_empty() {
+        let rule = p.services.iter().position(|r| r.entry.ssh(p));
+        let path = ingress::PathPolicy::compile(p, rule, false);
+        let verdict = if path.observe {
+            "observed return"
+        } else {
+            "dropped drop"
+        };
+        for (v, proto) in [(4, "ip"), (6, "ip6")] {
+            let ranges = p
+                .ssh_allow
+                .iter()
+                .filter(|n| n.addr().is_ipv4() == (v == 4))
+                .map(ToString::to_string)
+                .collect::<Vec<_>>();
+            let except = if ranges.is_empty() {
+                String::new()
+            } else {
+                format!("{proto} saddr != {{ {} }} ", ranges.join(", "))
+            };
+            t += &format!(
+                "meta nfproto ipv{v} tcp dport {port} {except}counter name count_{} counter name {verdict}\n",
+                path.id
+            );
+        }
+    }
     // goto prevents fall-through to the default policy, including for an
     // observed hit or an explicit exemption.
     for (i, r) in p
@@ -230,7 +364,7 @@ fn render(s: &State, bans: &[Ban], replace: bool, previous: Option<u16>) -> Resu
         t += &format!("{} dport {destination} goto svc{i}\n", r.entry.proto())
     }
     t += "goto sources\n}\n";
-    if !p.ports.is_empty() {
+    if !p.ports.is_empty() || p.services.iter().any(|r| r.entry.forward) {
         t += "chain forward_guard {\ntype filter hook forward priority -5; policy accept;\nct state established,related return\n";
         for (i, r) in p
             .services
@@ -244,15 +378,19 @@ fn render(s: &State, bans: &[Ban], replace: bool, previous: Option<u16>) -> Resu
                 r.entry.port
             );
         }
-        let ports = p
-            .ports
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(", ");
-        t += &format!(
-            "ct direction original ct status dnat meta l4proto tcp ct original proto-dst {{ {ports} }} goto forward_sources\n}}\n"
-        );
+        if p.ports.is_empty() {
+            t += "}\n";
+        } else {
+            let ports = p
+                .ports
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            t += &format!(
+                "ct direction original ct status dnat meta l4proto tcp ct original proto-dst {{ {ports} }} goto forward_sources\n}}\n"
+            );
+        }
     }
     t += "}\n";
     t += &static_sets(s);
@@ -269,6 +407,7 @@ pub fn apply_ports(s: &mut State, bans: &[Ban], previous: Option<u16>) -> Result
     if active {
         own()?;
     }
+    s.partitions = layout(s);
     let data = render(s, bans, active, previous)?;
     commit(&data)?;
     s.kernel = fingerprint()?;
@@ -425,6 +564,13 @@ fn groups(s: &State) -> Vec<(String, &Vec<IpNet>)> {
     groups
 }
 fn members(name: &str, entries: &Vec<IpNet>) -> Vec<IpNet> {
+    let mut out = raw_members(name, entries);
+    if !out.is_sorted_by_key(IpNet::addr) {
+        out.sort_unstable_by_key(IpNet::addr);
+    }
+    out
+}
+fn raw_members(name: &str, entries: &Vec<IpNet>) -> Vec<IpNet> {
     if name.ends_with('_') {
         return IpNet::aggregate(entries);
     }
@@ -440,55 +586,57 @@ fn static_matches(s: &State) -> Result<bool> {
     for (name, entries) in groups(s) {
         let nets = members(&name, entries);
         for v in [4, 6] {
-            if name.ends_with("ip") {
-                let mut expected = nets
-                    .iter()
-                    .filter(|n| n.addr().is_ipv4() == (v == 4))
-                    .map(|n| scalar(n.network()))
-                    .collect::<Vec<_>>();
-                let mut actual =
-                    netlink::dump(&format!("{name}{v}"), |v: &mut Vec<_>, e| v.push(e.addr))?;
-                expected.sort_unstable();
-                actual.sort_unstable();
-                if expected != actual {
-                    let duplicates = actual.windows(2).filter(|pair| pair[0] == pair[1]).count();
+            for (set, part) in partitions(s, &format!("{name}{v}"), &nets, v) {
+                if name.ends_with("ip") {
+                    let mut expected = part
+                        .iter()
+                        .filter(|n| n.addr().is_ipv4() == (v == 4))
+                        .map(|n| scalar(n.network()))
+                        .collect::<Vec<_>>();
+                    let mut actual = netlink::dump(&set, |v: &mut Vec<_>, e| v.push(e.addr))?;
+                    expected.sort_unstable();
+                    actual.sort_unstable();
+                    if expected != actual {
+                        let duplicates =
+                            actual.windows(2).filter(|pair| pair[0] == pair[1]).count();
+                        eprintln!(
+                            "核验 {name}{v} 时内容不一致，预期 {} 项，读取 {} 项，其中重复 {duplicates} 项",
+                            expected.len(),
+                            actual.len()
+                        );
+                        return Ok(false);
+                    }
+                    continue;
+                }
+                let expect = ranges(part, v == 4);
+                let mut at = 0;
+                let mut valid = true;
+                // nft may keep adjacent segments independent. Compare the union.
+                let mut current: Option<(u128, u128)> = None;
+                let mut check = |p| {
+                    valid &= expect.get(at) == Some(&p);
+                    at += 1;
+                };
+                intervals(&set, v == 4, |lo, hi, _| {
+                    if let Some((a, b)) = current {
+                        if b.checked_add(1) == Some(lo) {
+                            current = Some((a, hi));
+                            return;
+                        }
+                        check((a, b));
+                    }
+                    current = Some((lo, hi))
+                })?;
+                if let Some(p) = current {
+                    check(p)
+                }
+                if !valid || at != expect.len() {
                     eprintln!(
-                        "核验 {name}{v} 时内容不一致，预期 {} 项，读取 {} 项，其中重复 {duplicates} 项",
-                        expected.len(),
-                        actual.len()
+                        "核验 {name}{v} 时范围不一致，预期 {} 段，读取 {at} 段",
+                        expect.len()
                     );
                     return Ok(false);
                 }
-                continue;
-            }
-            let expect = ranges(&nets, v == 4);
-            let mut at = 0;
-            let mut valid = true;
-            // nft may keep adjacent segments independent. Compare the union.
-            let mut current: Option<(u128, u128)> = None;
-            let mut check = |p| {
-                valid &= expect.get(at) == Some(&p);
-                at += 1;
-            };
-            intervals(&format!("{name}{v}"), v == 4, |lo, hi, _| {
-                if let Some((a, b)) = current {
-                    if b.checked_add(1) == Some(lo) {
-                        current = Some((a, hi));
-                        return;
-                    }
-                    check((a, b));
-                }
-                current = Some((lo, hi))
-            })?;
-            if let Some(p) = current {
-                check(p)
-            }
-            if !valid || at != expect.len() {
-                eprintln!(
-                    "核验 {name}{v} 时范围不一致，预期 {} 段，读取 {at} 段",
-                    expect.len()
-                );
-                return Ok(false);
             }
         }
     }
@@ -517,8 +665,8 @@ pub fn timed_matches(bans: &[Ban]) -> Result<bool> {
         let mut valid = true;
         let mut check = |lo, hi, ttl: Option<u64>| {
             let until = expect.remove(&(set.to_string(), lo, hi));
-            valid &=
-                matches!((until,ttl),(Some(t),Some(ms)) if (t-now()).abs_diff((ms/1000) as i64)<=2);
+            valid &= matches!((until, ttl), (Some(i64::MAX), None))
+                || matches!((until,ttl),(Some(t),Some(ms)) if (t-now()).abs_diff((ms/1000) as i64)<=2);
         };
         if set == "auto6net" {
             intervals(set, false, &mut check)?;

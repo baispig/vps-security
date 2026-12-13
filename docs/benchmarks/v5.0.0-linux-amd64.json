@@ -1,0 +1,84 @@
+{
+  "version": "vps-security 5.0.0",
+  "system": "Linux 6.18.58.1-microsoft-standard-WSL2",
+  "arch": "x86_64",
+  "target": "x86_64-unknown-linux-musl",
+  "storage": "tmpfs",
+  "nft": "nftables v1.0.9 (Old Doc Yak #3)",
+  "results": [
+    {
+      "apply_ms": 7546.39,
+      "checks": 1,
+      "child_system_s": 13.14,
+      "child_user_s": 16.305,
+      "concurrent_ban": {
+        "median_ms": 2.42,
+        "p95_ms": 3.15,
+        "samples": 200
+      },
+      "fixture": "ipv6-hosts",
+      "load_child_peak_kib": 414344,
+      "monitor": {
+        "median_ms": 1243.41,
+        "p95_ms": 1261.86,
+        "samples": 3
+      },
+      "monitor_kib": 58496,
+      "plan_ms": 1084.72,
+      "preview": {
+        "median_ms": 389.67,
+        "p95_ms": 392.44,
+        "samples": 4
+      },
+      "remove": {
+        "median_ms": 1260.09,
+        "p95_ms": 1306.63,
+        "samples": 8
+      },
+      "rules": 1000000,
+      "status": {
+        "median_ms": 2.26,
+        "p95_ms": 2.84,
+        "samples": 50
+      },
+      "verified_rules": 1000000
+    },
+    {
+      "apply_ms": 10753.52,
+      "checks": 1,
+      "child_system_s": 15.141,
+      "child_user_s": 15.17,
+      "concurrent_ban": {
+        "median_ms": 2.41,
+        "p95_ms": 3.26,
+        "samples": 200
+      },
+      "fixture": "dual-stack-cidr-8-services",
+      "load_child_peak_kib": 947332,
+      "monitor": {
+        "median_ms": 1180,
+        "p95_ms": 1216.34,
+        "samples": 3
+      },
+      "monitor_kib": 55900,
+      "plan_ms": 1017.84,
+      "preview": {
+        "median_ms": 323.01,
+        "p95_ms": 326.2,
+        "samples": 4
+      },
+      "remove": {
+        "median_ms": 1059.51,
+        "p95_ms": 1107.37,
+        "samples": 8
+      },
+      "rules": 1000000,
+      "status": {
+        "median_ms": 3.3,
+        "p95_ms": 3.91,
+        "samples": 50
+      },
+      "verified_rules": 1000000
+    }
+  ]
+}

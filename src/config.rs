@@ -9,15 +9,17 @@ pub fn load(file: &str) -> Result<(Policy, u64)> {
         .open(file)?;
     ensure!(f.metadata()?.is_file(), "expected regular TOML file");
     let mut input = String::new();
-    f.take(8388609).read_to_string(&mut input)?;
-    ensure!(input.len() <= 8388608, "TOML too large");
+    const MAX_TOML: u64 = 64 * 1024 * 1024;
+    ensure!(f.metadata()?.len() <= MAX_TOML, "TOML exceeds 64 MiB");
+    f.take(MAX_TOML + 1).read_to_string(&mut input)?;
+    ensure!(input.len() as u64 <= MAX_TOML, "TOML too large");
     parse(&input)
 }
 fn parse(input: &str) -> Result<(Policy, u64)> {
     let mut t = toml::from_str::<toml::Table>(input)?;
     ensure!(
-        t.remove("schema").and_then(|v| v.as_integer()) == Some(4),
-        "expected schema = 4"
+        t.remove("schema").and_then(|v| v.as_integer()) == Some(5),
+        "expected schema = 5"
     );
     let base = t
         .remove("base_generation")
@@ -46,6 +48,9 @@ fn parse(input: &str) -> Result<(Policy, u64)> {
 pub fn export(p: &Policy, generation: u64) -> Result<String> {
     let mut t = toml::Table::try_from(p)?;
     t.remove("admin");
+    if p.defense == defense::Settings::default() {
+        t.remove("defense");
+    }
     // Keep the end of an exported file ready for a first [[services]] table.
     if p.services.is_empty() {
         t.remove("services");
@@ -55,7 +60,7 @@ pub fn export(p: &Policy, generation: u64) -> Result<String> {
             t.remove(key);
         }
     }
-    t.insert("schema".into(), 4i64.into());
+    t.insert("schema".into(), 5i64.into());
     t.insert("base_generation".into(), i64::try_from(generation)?.into());
     Ok(toml::to_string_pretty(&t)?)
 }
@@ -73,8 +78,8 @@ fn schema_and_presets() -> Result<()> {
         assert!(parse(&(doc + "\nguard = false\n")).is_err());
     }
     assert!(parse("profile='light'").is_err());
-    assert!(parse("schema=4\nbase_generation=1\nprofile='custom'").is_err());
-    let p = parse("schema=4\nbase_generation=0\nprofile='strict'")?.0;
+    assert!(parse("schema=5\nbase_generation=1\nprofile='custom'").is_err());
+    let p = parse("schema=5\nbase_generation=0\nprofile='strict'")?.0;
     assert!(p.guard && !p.harden && p.rate && p.heal && !p.observe);
     Ok(())
 }
