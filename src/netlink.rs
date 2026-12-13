@@ -39,7 +39,7 @@ fn batch(b: &Ban, exists: bool) -> Result<Vec<u8>> {
         if (!insert && !exists) || (insert && b.until <= now()) {
             continue;
         }
-        let mut a = attr(1, b"vps_guard3\0");
+        let mut a = attr(1, b"vps_guard4\0");
         a.extend(attr(2, format!("{set}\0").as_bytes()));
         let mut item = attr(0x8001, &attr(1, &ip));
         if insert {
@@ -372,6 +372,55 @@ fn truncated_attributes() {
 fn own_table(bytes: &[u8]) -> bool {
     bytes.strip_suffix(&[0]) == Some(firewall::TABLE.as_bytes())
 }
+// Require BOTH identifiers in one inet chain record. Never combine attributes
+// from different tables. request() validates family, sequence and completion.
+fn marker(data: &[u8]) -> Result<bool> {
+    let (mut table, mut name) = (None, None);
+    walk(data, |tag, b| {
+        match tag {
+            1 => ensure!(
+                table.replace(own_table(b)).is_none(),
+                "duplicate chain table"
+            ),
+            3 => ensure!(
+                name.replace(b == b"managed_by_vps_security\0").is_none(),
+                "duplicate chain name"
+            ),
+            _ => {}
+        }
+        Ok(())
+    })?;
+    Ok(table == Some(true) && name == Some(true))
+}
+
+pub fn managed() -> Result<bool> {
+    let mut found = false;
+    let filter = attr(1, format!("{}\0", firewall::TABLE).as_bytes());
+    // A timed write already owns the netlink lock. Never reacquire it here.
+    request(4, &filter, |chain| {
+        found |= marker(chain)?;
+        Ok(())
+    })?;
+    Ok(found)
+}
+
+#[test]
+fn exact_ownership_marker() -> Result<()> {
+    let table = attr(1, b"vps_guard4\0");
+    let name = attr(3, b"managed_by_vps_security\0");
+    assert!(marker(&[name.clone(), table.clone()].concat())?);
+    assert!(!marker(&table)?);
+    assert!(!marker(&name)?);
+    assert!(!marker(
+        &[attr(1, b"someone_else\0"), name.clone()].concat()
+    )?);
+    assert!(!marker(
+        &[table.clone(), attr(3, b"managed_by_vps_security_2\0")].concat()
+    )?);
+    assert!(marker(&[table, name.clone(), name].concat()).is_err());
+    assert!(marker(&[0, 0, 0]).is_err());
+    Ok(())
+}
 pub fn table() -> Result<Option<u32>> {
     let mut found = None;
     request(1, &[], |data| {
@@ -392,45 +441,48 @@ pub fn table() -> Result<Option<u32>> {
     })?;
     Ok(found)
 }
-pub fn counters() -> Result<(i64, i64)> {
-    let mut pair = (None, None);
-    let filter = attr(1, format!("{}\0", firewall::TABLE).as_bytes());
-    request(19, &filter, |data| {
-        let mut own = false;
-        let mut index = 0;
-        let mut packets = 0;
-        walk(data, |t, b| {
-            match t {
-                1 => own = own_table(b),
-                2 => {
-                    index = match b {
-                        b"dropped\0" => 1,
-                        b"observed\0" => 2,
-                        _ => 0,
+pub fn packet_counts() -> Result<std::collections::BTreeMap<String, i64>> {
+    snapshot(|| {
+        let mut counts = std::collections::BTreeMap::new();
+        let filter = attr(1, format!("{}\0", firewall::TABLE).as_bytes());
+        request(19, &filter, |data| {
+            let mut own = false;
+            let mut name = None;
+            let mut value = None;
+            walk(data, |tag, bytes| {
+                match tag {
+                    1 => own = own_table(bytes),
+                    2 => {
+                        name = Some(
+                            std::str::from_utf8(bytes.strip_suffix(&[0]).context("counter name")?)?
+                                .to_string(),
+                        )
                     }
+                    4 => walk(bytes, |k, b| {
+                        if k == 2 {
+                            value = Some(i64::try_from(u64::from_be_bytes(b.try_into()?))?);
+                        }
+                        Ok(())
+                    })?,
+                    _ => {}
                 }
-                4 if own && index != 0 => walk(b, |tag, raw| {
-                    if tag == 2 {
-                        packets = i64::try_from(u64::from_be_bytes(raw.try_into()?))?
-                    }
-                    Ok(())
-                })?,
-                _ => {}
+                Ok(())
+            })?;
+            if own && let (Some(n), Some(v)) = (name, value) {
+                counts.insert(n, v);
             }
             Ok(())
         })?;
-        if own {
-            match index {
-                1 => pair.0 = Some(packets),
-                2 => pair.1 = Some(packets),
-                _ => {}
-            }
-        }
-        Ok(())
-    })?;
+        Ok(counts)
+    })
+}
+pub fn counters() -> Result<(i64, i64)> {
+    let counts = packet_counts()?;
     Ok((
-        pair.0.context("missing drop counter")?,
-        pair.1.context("missing observation counter")?,
+        *counts.get("dropped").context("missing drop counter")?,
+        *counts
+            .get("observed")
+            .context("missing observation counter")?,
     ))
 }
 pub fn structure() -> Result<String> {

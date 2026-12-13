@@ -1,7 +1,7 @@
 name: Rust CI
 on:
   push:
-    branches: [v3, 'v3.*', main]
+    branches: [v4, 'v4.*', main]
   pull_request:
   workflow_dispatch:
   workflow_call:
@@ -24,7 +24,7 @@ jobs:
           rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt,clippy
           rustup default "$RUST_VERSION"
           for f in tests/*.sh scripts/*.sh; do bash -n "$f"; done
-          shellcheck scripts/*.sh tests/installer.sh tests/boot.sh
+          shellcheck scripts/*.sh tests/installer.sh tests/boot.sh tests/runtime.sh
           bash tests/installer.sh
           cargo fmt --all --check
           cargo clippy --locked --all-targets -- -D warnings
@@ -37,7 +37,7 @@ jobs:
           testbin=$(cargo test --locked --no-run --message-format=json | jq -r 'select(.profile.test == true and .executable != null and .target.name == "vps-security") | .executable' | head -1)
           sudo env VPS_ISOLATED=yes unshare --net --mount --propagation private bash -ec '
             mount -t tmpfs tmpfs /var/lib
-            mkdir -m 700 /var/lib/vps-security-v3
+            mkdir -m 700 /var/lib/vps-security-v4
             "$1" --ignored --nocapture
           ' kernel "$testbin"
   audit:
@@ -77,7 +77,8 @@ jobs:
           target="$ARCH-unknown-linux-musl"
           rustup toolchain install "$RUST_VERSION" --profile minimal --target "$target"
           rustup default "$RUST_VERSION"
-          export SOURCE_DATE_EPOCH="$(git show -s --format=%ct HEAD)"
+          SOURCE_DATE_EPOCH="$(git show -s --format=%ct HEAD)"
+          export SOURCE_DATE_EPOCH
           export RUSTFLAGS="--remap-path-prefix=$PWD=/src --remap-path-prefix=$HOME/.cargo=/cargo"
           CC=musl-gcc cargo build --release --locked --target "$target"
           mkdir dist
@@ -89,16 +90,18 @@ jobs:
           sudo bash tests/traffic.sh "$file"
           sudo bash tests/regression.sh "$file"
           sudo env VPS_BENCH=1 bash tests/regression.sh "$file" | tee bench.json
+          sudo env VPS_BENCH=1 VPS_MIXED=1 bash tests/regression.sh "$file" | tee bench-mixed.json
           python3 - <<'PY'
           import json
-          r=json.load(open('bench.json'))
-          assert r["concurrent_ban"]["samples"] >= 200
-          assert r["monitor_kib"] < 65536
+          for path in ("bench.json","bench-mixed.json"):
+              r=json.load(open(path))
+              assert r["concurrent_ban"]["samples"] >= 200
+              assert r["monitor_kib"] < 65536
           PY
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: performance-${{ matrix.arch }}
-          path: bench.json
+          path: bench*.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: binary-${{ matrix.arch }}
@@ -109,8 +112,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        arch: [x86_64, aarch64]
         image: ["debian:12", "debian:13", "ubuntu:22.04", "ubuntu:24.04", "ubuntu:26.04", "opensuse/leap:16.0", "opensuse/leap:16.1"]
-    runs-on: ubuntu-24.04
+    runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -118,41 +122,55 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
-          name: binary-x86_64
+          name: binary-${{ matrix.arch }}
           path: dist
       - name: Exercise real nftables with synthetic data
         env:
+          ARCH: ${{ matrix.arch }}
           IMAGE: ${{ matrix.image }}
         run: |
-          chmod +x dist/vps-security-x86_64-linux-musl
+          test "$ARCH" = "$(uname -m)"
+          chmod +x "dist/vps-security-$ARCH-linux-musl"
           docker run --rm --cap-add NET_ADMIN -e VPS_ISOLATED=yes \
-            -v "$PWD/dist/vps-security-x86_64-linux-musl:/bin/vps-security:ro" \
+            -v "$PWD/dist/vps-security-$ARCH-linux-musl:/bin/vps-security:ro" \
             -v "$PWD/tests:/suite:ro" "$IMAGE" sh /suite/container.sh
   systemd:
     needs: build
-    runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        distro: [debian, ubuntu, opensuse]
+        include:
+          - {distro: debian, arch: x86_64}
+          - {distro: opensuse, arch: x86_64}
+          - {distro: ubuntu, arch: x86_64, small: '1'}
+          - {distro: ubuntu, arch: aarch64}
+          - {distro: ubuntu, arch: x86_64, runtime: docker}
+          - {distro: ubuntu, arch: x86_64, runtime: podman}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
-          name: binary-x86_64
+          name: binary-${{ matrix.arch }}
           path: dist
       - name: Test boot recovery via two independent SSH connections in a disposable VM
         env:
+          VPS_SMALL: ${{ matrix.small }}
+          VPS_RUNTIME: ${{ matrix.runtime }}
+          ARCH: ${{ matrix.arch }}
           DISTRO: ${{ matrix.distro }}
         run: |
           sudo apt-get -qq update
-          sudo apt-get install -y -qq --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils genisoimage
-          binary=dist/vps-security-x86_64-linux-musl
+          test "$(uname -m)" = "$ARCH"
+          packages=(qemu-system-x86)
+          if [[ $ARCH == aarch64 ]]; then packages=(qemu-system-arm qemu-efi-aarch64); fi
+          sudo apt-get install -y -qq --no-install-recommends "${packages[@]}" qemu-utils cloud-image-utils genisoimage
+          binary=dist/vps-security-$ARCH-linux-musl
           if [[ -c /dev/kvm ]]; then
-            sudo setpriv --reuid="$(id -u)" --regid="$(id -g)" --groups="$(stat -c %g /dev/kvm)" --no-new-privs bash tests/boot.sh "$binary" "$DISTRO"
+            sudo env VPS_RUNTIME="$VPS_RUNTIME" VPS_SMALL="$VPS_SMALL" setpriv --reuid="$(id -u)" --regid="$(id -g)" --groups="$(stat -c %g /dev/kvm)" --no-new-privs bash tests/boot.sh "$binary" "$DISTRO"
           else
             bash tests/boot.sh "$binary" "$DISTRO"
           fi

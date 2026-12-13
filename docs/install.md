@@ -1,61 +1,64 @@
-# 选择安装方式
+# 安装与确认
 
-[返回首页](../README.md) · [安装失败怎么办](troubleshooting.md)
+[首页](../README.md) · [故障排查](troubleshooting.md)
 
-普通 VPS 使用[首页的一行命令](../README.md#1-安装)。下列命令针对 v3.1.0 正式版，首次安装任选一种。请用 Bash，保留原 SSH 会话。
+以下命令固定到 v4.0.0 正式发布附件。发布前请使用[源码测试说明](development.md)。任选一条，在目标主机 Bash 运行。不要把多条命令连续执行。
 
-## 只观察
-
-如果服务器经由代理、CDN 或监控节点访问，先统计命中，再决定是否拦截。
+## 普通 VPS
 
 ```bash
-(s=$(curl -qfsSL https://github.com/baispig/vps-security/releases/download/v3.1.0/install.sh) && bash -c "$s" -- --observe)
+(s=$(curl -qfsSL https://github.com/baispig/vps-security/releases/download/v4.0.0/install.sh) && bash -c "$s" --)
 ```
 
-按提示在新的 SSH 连接确认。确认后运行 `sudo vps-security report` 核对命中，再用 `sudo vps-security observe off` 开启拦截。若显示待确认，请再次按提示验证新连接。
-
-## 容器主机
-
-这两种模式也保护本机入站，额外覆盖目标地址转换（DNAT）之前的 TCP 80 和 443 端口。用户态转发、反向代理或 rootless 容器可能只暴露代理地址。
-
-**Docker**
+## 只检查环境
 
 ```bash
-(s=$(curl -qfsSL https://github.com/baispig/vps-security/releases/download/v3.1.0/install.sh) && bash -c "$s" -- --mode docker)
+(s=$(curl -qfsSL https://github.com/baispig/vps-security/releases/download/v4.0.0/install.sh) && bash -c "$s" -- --check)
 ```
 
-**Podman**
+基础检查不会改系统，也不会验证网络可达性、内核权限或所有资源归属。
+
+## 首次只观察
 
 ```bash
-(s=$(curl -qfsSL https://github.com/baispig/vps-security/releases/download/v3.1.0/install.sh) && bash -c "$s" -- --mode podman)
+(s=$(curl -qfsSL https://github.com/baispig/vps-security/releases/download/v4.0.0/install.sh) && bash -c "$s" -- --observe)
 ```
 
-如果只需观察，在命令最后一个 `)` 前加 ` --observe`。重复运行安装器会保留原配置。已有 v3.1 主机可在菜单 **25** 调整范围。
+观察模式记录命中，不执行本工具的丢包动作。查看 `sudo vps-security status`。准备好后从菜单 27 预览并切换到实际拦截。
 
-## 检查系统
+## Docker 或 Podman 主机
 
 ```bash
-(s=$(curl -qfsSL https://github.com/baispig/vps-security/releases/download/v3.1.0/install.sh) && bash -c "$s" -- --check)
+(s=$(curl -qfsSL https://github.com/baispig/vps-security/releases/download/v4.0.0/install.sh) && bash -c "$s" -- --mode docker)
 ```
 
-此命令只做本地基础检查，不验证下载连通性和内核权限。安装器会在正式安装时检查 nftables 管理权限。若实例不具备该权限，请在宿主机运行。
+```bash
+(s=$(curl -qfsSL https://github.com/baispig/vps-security/releases/download/v4.0.0/install.sh) && bash -c "$s" -- --mode podman)
+```
 
-SSH 端口默认从连接中读取。需要手动指定时，在安装命令最后一个 `)` 前加 ` --ssh-port 2222`，替换为实际端口。
+默认额外覆盖 DNAT 外部 TCP 80 和 443。`--mode auto` 依据本机常用运行时套接字判断，仍需核对实际网络路径。其他端口、UDP、反向代理和 rootless 网络见[入口规则](policy.md)。
 
-## 离线安装
+## 首次执行会发生什么
 
-1. 在能访问 GitHub 的机器下载[固定的安装脚本](https://github.com/baispig/vps-security/releases/download/v3.1.0/install.sh)和 [v3.1.0 正式程序](https://github.com/baispig/vps-security/releases/tag/v3.1.0)。根据 `uname -m` 选 x86_64 或 aarch64 文件。
-2. 上传到 VPS 的同一目录，保留文件名。完全断网时提前装好 nftables 和 iproute2。
-3. 在该目录运行下面这行。若只是无法访问 GitHub、仍能下载在线名单，去掉末尾的 `--offline`。
+1. 脚本先确认 Linux、systemd、CPU 和程序路径。下载当前架构的静态文件并校验固定 SHA-256。缺少依赖时使用 apt 或 zypper 补装 nftables、iproute2 和 CA。普通用户会收到 sudo 提示。
+2. 在目标文件系统的 root 私有目录复核摘要与版本，通过程序内置的 Sigstore 验证器检查随安装器分发的构建证明，再安装程序与服务。遇到陌生资源停止，不会自动清理其他防火墙。
+3. 默认从 SSH 会话读取管理地址和本机端口。若自动识别不适用，可附加 `--ssh-port 2222` 指定本机真实监听端口。只在理解自动修复限制后使用 `--heal`。
+4. 加载规则后保留原终端。通过**全新 SSH 连接**运行安装器打印的确认命令。启用了连接复用时可用 `ssh -o ControlMaster=no -o ControlPath=none 用户@主机`。直接从本机控制台启动的变更可在控制台确认。
+5. 运行 `sudo vps-security health`。超时、待确认时重启或主动 `cancel` 都触发撤销。首次撤销后程序仍在，防护没有启用。已有同一构建时重跑原命令会保留策略，等待期间不会延长截止时间。
+
+## 离线与信任边界
+
+从同一发布页取得 `install.sh` 和本机架构文件，通过独立可信渠道核对附件。预先准备好系统依赖后，可在目标机运行以下命令。
 
 ```bash
 bash install.sh --binary "./vps-security-$(uname -m)-linux-musl" --offline
 ```
 
-**离线初始化不会加载 AS31898 或 DROP。** 联网后，v3.0 用户按[策略编辑指南](policy.md#编辑配置)设置 `asns = [31898]` 和 `drop_feed = true`。v3.1 用户可直接选菜单 **26**。
+`--offline` 仅跳过初始化在线名单。没有 `--binary` 时仍要下载程序。离线安装后可从菜单 26 预览启用默认名单。
 
-## 下载校验
+一键方式信任 GitHub 交付的安装脚本及其内置摘要。程序对自身的证明检查不能替代独立核验安装器。希望独立验证的管理员可在可信机器上用已登录的 GitHub CLI 核验来源，把 `SHA` 设为独立核对的发布提交全长摘要，再执行以下命令。普通安装无需 GitHub 账号。
 
-首页命令固定到 v3.1.0 正式发布的 `install.sh`。Bash 在 curl 成功后才执行下载的脚本。脚本会在下载后和复制到受管目录后分别核对正式程序 SHA-256，再检查程序版本。
-
-可选的 `--verify` 会额外调用支持 `--source-digest` 且已登录的 GitHub CLI 验证构建来源。普通安装和 v3.1 内置更新无需 gh。
+```bash
+gh attestation verify install.sh --repo baispig/vps-security --source-ref refs/tags/v4.0.0 --source-digest "$SHA"
+gh attestation verify "./vps-security-$(uname -m)-linux-musl" --repo baispig/vps-security --source-ref refs/tags/v4.0.0 --source-digest "$SHA"
+```

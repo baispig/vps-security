@@ -1,7 +1,7 @@
 //! The only external policy format. DB records hold expanded effective policies.
 use crate::*;
 use std::io::Read;
-const SWITCHES: [&str; 5] = ["rate", "guard", "harden", "heal", "observe"];
+const SWITCHES: [&str; 3] = ["rate", "guard", "heal"];
 pub fn load(file: &str) -> Result<(Policy, u64)> {
     let f = fs::File::options()
         .read(true)
@@ -16,8 +16,8 @@ pub fn load(file: &str) -> Result<(Policy, u64)> {
 fn parse(input: &str) -> Result<(Policy, u64)> {
     let mut t = toml::from_str::<toml::Table>(input)?;
     ensure!(
-        t.remove("schema").and_then(|v| v.as_integer()) == Some(3),
-        "expected schema = 3"
+        t.remove("schema").and_then(|v| v.as_integer()) == Some(4),
+        "expected schema = 4"
     );
     let base = t
         .remove("base_generation")
@@ -32,25 +32,30 @@ fn parse(input: &str) -> Result<(Policy, u64)> {
     for key in SWITCHES {
         ensure!(
             t.contains_key(key) == (profile == "custom"),
-            "presets take no switches; custom requires all five ({key})"
+            "presets take no switches; custom requires all three ({key})"
         );
     }
     let mut policy: Policy = t.try_into()?;
     if profile != "custom" {
         policy.preset(&profile)?;
     }
+    policy.normalize();
     policy.validate()?;
     Ok((policy, u64::try_from(base)?))
 }
 pub fn export(p: &Policy, generation: u64) -> Result<String> {
     let mut t = toml::Table::try_from(p)?;
     t.remove("admin");
+    // Keep the end of an exported file ready for a first [[services]] table.
+    if p.services.is_empty() {
+        t.remove("services");
+    }
     if p.profile != "custom" {
         for key in SWITCHES {
             t.remove(key);
         }
     }
-    t.insert("schema".into(), 3i64.into());
+    t.insert("schema".into(), 4i64.into());
     t.insert("base_generation".into(), i64::try_from(generation)?.into());
     Ok(toml::to_string_pretty(&t)?)
 }
@@ -61,11 +66,15 @@ fn schema_and_presets() -> Result<()> {
         p.preset(level)?;
         let doc = export(&p, 42)?;
         assert_eq!(parse(&doc)?, (p, 42));
+        let additional = format!("{doc}\n[[services]]\nentry = 'host/udp/443'\nobserve = true\n");
+        let amended = parse(&additional)?.0;
+        assert!(amended.services[0].observe);
+        assert_eq!(parse(&export(&amended, 42)?)?.0, amended);
         assert!(parse(&(doc + "\nguard = false\n")).is_err());
     }
     assert!(parse("profile='light'").is_err());
-    assert!(parse("schema=3\nbase_generation=1\nprofile='custom'").is_err());
-    let p = parse("schema=3\nbase_generation=0\nprofile='strict'")?.0;
-    assert!(p.guard && p.harden && p.rate && p.heal && !p.observe);
+    assert!(parse("schema=4\nbase_generation=1\nprofile='custom'").is_err());
+    let p = parse("schema=4\nbase_generation=0\nprofile='strict'")?.0;
+    assert!(p.guard && !p.harden && p.rate && p.heal && !p.observe);
     Ok(())
 }

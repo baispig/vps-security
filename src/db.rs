@@ -14,12 +14,9 @@ pub struct Head {
 }
 impl Head {
     pub fn from_state(s: &State) -> Self {
-        let mut p = s.policy.clone();
-        p.allow = vec![];
-        p.block = vec![];
         Self {
             generation: s.generation,
-            policy: p,
+            policy: s.policy.without_lists(),
             kernel: s.kernel.clone(),
             stale: s.stale.len(),
             feeds: s.feeds.len(),
@@ -60,8 +57,23 @@ pub fn named_lock(name: &str) -> Result<Lock> {
 }
 impl Db {
     pub fn open() -> Result<Self> {
-        let db = Self::prepare(Connection::open(format!("{ROOT}/state.db"))?)?;
-        Ok(db)
+        let path = format!("{ROOT}/state.db");
+        match fs::symlink_metadata(&path) {
+            Ok(info) => ensure!(
+                info.is_file()
+                    && info.uid() == 0
+                    && info.mode() & 0o077 == 0
+                    && info.nlink() == 1
+                    && info.len() > 0,
+                "拒绝接管未知数据库文件 {path}"
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => ensure!(
+                fs::read_dir(ROOT)?.next().is_none(),
+                "状态目录 {ROOT} 已被占用，未写入"
+            ),
+            Err(e) => return Err(e.into()),
+        }
+        Self::prepare(Connection::open(path)?)
     }
     pub fn prepare(c: Connection) -> Result<Self> {
         c.busy_timeout(std::time::Duration::from_secs(5))?;
@@ -72,16 +84,21 @@ impl Db {
             true,
         )?;
         let version: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        let owner: i64 = c.query_row("PRAGMA application_id", [], |r| r.get(0))?;
         if version == 0 {
+            ensure!(owner == 0, "unknown database owner");
             ensure!(!c.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table') AND (SELECT user_version FROM pragma_user_version)=0",[],|r|r.get::<_,bool>(0))?, "unknown database, refusing to initialize");
         } else {
-            ensure!(version == 3, "unsupported database format");
+            ensure!(
+                version == 4 && owner == 0x56505334,
+                "unknown database owner or format"
+            );
         }
         c.execute_batch(
             "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA journal_size_limit=4194304;
  PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF;",
         )?;
-        if version == 3 {
+        if version == 4 {
             return Ok(Self(c));
         }
         c.execute_batch("BEGIN IMMEDIATE;
@@ -99,7 +116,7 @@ impl Db {
  CREATE INDEX IF NOT EXISTS events_time ON events(at);
  CREATE TABLE IF NOT EXISTS days(day TEXT PRIMARY KEY,drops INTEGER,observed INTEGER,failed INTEGER,accepted INTEGER,report TEXT);
  CREATE TABLE IF NOT EXISTS queue(key TEXT PRIMARY KEY,body TEXT,created INTEGER,due INTEGER,attempt INTEGER);
- PRAGMA user_version=3; COMMIT;")?;
+ PRAGMA application_id=0x56505334; PRAGMA user_version=4; COMMIT;")?;
         Ok(Self(c))
     }
     pub fn get<T: DeserializeOwned>(&self, k: &str) -> Result<Option<T>> {
@@ -170,7 +187,7 @@ impl Db {
         }
         let mut q = self
             .0
-            .prepare("SELECT lo,hi FROM allowed ORDER BY family DESC,lo")?;
+            .prepare("SELECT lo,hi,family FROM allowed ORDER BY family DESC,lo")?;
         let mut rows = q.query([])?;
         let mut nets = IpNet::aggregate(&s.policy.allow);
         nets.sort_by_key(|n| n.addr());
@@ -178,7 +195,8 @@ impl Db {
             let Some(row) = rows.next()? else {
                 return Ok(false);
             };
-            if row.get_ref(0)?.as_blob()? != address(n.network())
+            if row.get::<_, i64>(2)? != i64::from(n.addr().is_ipv4())
+                || row.get_ref(0)?.as_blob()? != address(n.network())
                 || row.get_ref(1)?.as_blob()? != address(n.broadcast())
             {
                 return Ok(false);
@@ -260,7 +278,7 @@ impl Db {
         self.tx(|| {
             self.archive_active()?;
             self.0.execute_batch(
-                "DELETE FROM kv WHERE key IN ('active','generation','head','mirror','dirty','receipt','sysctl-intent','counters','previous','cursor','last-repair','last-check','next-refresh','feed-retry','prefetched');
+                "DELETE FROM kv WHERE key IN ('active','generation','head','mirror','dirty','receipt','sysctl-intent','counters','previous','cursor','last-repair','last-check','next-refresh','feed-retries','prefetched');
                  DELETE FROM bans; DELETE FROM allowed; DELETE FROM penalties; DELETE FROM queue;"
             )?;
             Ok(())
@@ -292,9 +310,12 @@ impl Db {
             if s.generation == 1 || !self.has("next-refresh")? {
                 self.set("next-refresh", &(now() + 86400))?;
             }
-            if s.stale.is_empty() && (s.generation == 1 || s.feeds.is_empty()) {
-                self.del("feed-retry")?;
+            if feeds::soonest(self)?
+                .is_some_and(|r| r.initial || r.policy().sources() != s.policy.sources())
+            {
+                self.del("feed-retries")?;
             }
+            self.del("pending-clock")?;
             self.del("pending")?;
             self.set("receipt", &(s.generation, "committed", now()))
         })

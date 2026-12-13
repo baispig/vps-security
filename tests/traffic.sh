@@ -40,6 +40,8 @@ ip link set lo up
 ip link add left type veth peer c0 netns "$client"
 ip link add right type veth peer s0 netns "$server"
 ip link set left up
+ip addr add 198.18.1.3/32 dev left
+ip -6 addr add 2001:db8:1::3/128 dev left nodad
 ip link set right up
 ip addr add 198.18.1.1/24 dev left
 ip addr add 198.18.2.1/24 dev right
@@ -58,12 +60,14 @@ nft -f - <<'RULES'
 table inet test_dnat {
   chain pre {
     type nat hook prerouting priority dstnat; policy accept;
-    iifname "left" tcp dport 443 dnat ip to 198.18.2.2:8443
-    iifname "left" tcp dport 443 dnat ip6 to [2001:db8:2::2]:8443
+    iifname "left" ip daddr 198.18.1.1 tcp dport 443 dnat ip to 198.18.2.2:8443
+    iifname "left" ip6 daddr 2001:db8:1::1 tcp dport 443 dnat ip6 to [2001:db8:2::2]:8443
   }
 }
 RULES
 for proto in 4 6; do
+  nc -"$proto" -l -k 443 </dev/null >/dev/null &
+  pids+=("$!")
   nc -"$proto" -l -k 8080 </dev/null >"$tmp/data$proto" &
   pids+=("$!")
   nsenter -n -t "$server" -- nc -"$proto" -l -k 8443 </dev/null >/dev/null &
@@ -75,9 +79,33 @@ probe(){
 }
 # Simulate a local SSH listener with established traffic on port 8080.
 v init --mode docker --offline --ssh-port 8080
+# Exercise the rate meter against the synthetic SSH listener only.
+v profile standard --commit
+for family in 4 6;do
+  if [[ $family == 4 ]];then dst=198.18.1.1; src=198.18.1.2; else dst=2001:db8:1::1; src=2001:db8:1::2;fi
+  v check "$src" --port 8080 |grep '"policy_action":"rate-limited"'
+  c python3 - "$dst" <<'PY'
+import socket,sys,time
+host=sys.argv[1]
+for n in range(12):
+    try:
+        with socket.create_connection((host,8080), timeout=0.5):
+            pass
+        time.sleep(0.05)
+    except socket.timeout:
+        assert n>=9, n
+        break
+else:
+    raise AssertionError("The SSH rate limit did not take effect")
+PY
+  v status |python3 -c 'import json,sys;assert json.load(sys.stdin)["drops_since_reload"]>0'
+  probe pass "$dst" 443
+  echo "PASS IPv$family SSH rate meter does not affect published service"
+done
+v profile light --commit
 v export >"$tmp/rules.toml"
 sed -i 's/^profile = .*/profile = "custom"/' "$tmp/rules.toml"
-printf '\nrate=false\nguard=true\nheal=false\nharden=false\nobserve=false\n' >>"$tmp/rules.toml"
+printf '\nrate=false\nguard=true\nheal=false\n' >>"$tmp/rules.toml"
 digest=$(v plan "$tmp/rules.toml" |sed -n 's/.*"policy_digest":"\([a-f0-9]*\)".*/\1/p')
 v apply "$tmp/rules.toml" --commit --digest "$digest"
 mkfifo "$tmp/stream"
@@ -100,7 +128,7 @@ for family in 4 6; do
   received initial
   # Insert a fixture in this isolated namespace. New connections must be
   # denied at the SSH port only. The existing stream must still carry data.
-  nft "add element inet vps_guard3 auto$family { $src timeout 30s }"
+  nft "add element inet vps_guard4 auto$family { $src timeout 30s }"
   echo established >&3
   received established
   exec 3>&-
@@ -111,16 +139,16 @@ for family in 4 6; do
   v trust "$src" --for 30s
   probe pass "$dst" 8080
   v trust "$src" --revoke
-  nft "delete element inet vps_guard3 auto$family { $src }"
+  nft "delete element inet vps_guard4 auto$family { $src }"
   echo "PASS IPv$family established stream, SSH-only ban and temporary trust"
   v ban "$src" --for 5s
   for port in 8080 443; do probe drop "$dst" "$port"; done
   sleep 4
   for port in 8080 443; do probe pass "$dst" "$port"; done
-  v observe on
+  v observe on --commit
   v list block add "$src"
   probe pass "$dst" 443
-  v observe off
+  v observe off --commit
   probe drop "$dst" 443
   v list allow add "$src"
   probe pass "$dst" 443
@@ -129,3 +157,88 @@ for family in 4 6; do
 done
 v report | grep -E '"dropped":[1-9]'
 nft list table inet test_dnat >/dev/null
+# Synthetic source records. The networks below exist only on the disconnected veth.
+c ip addr add 11.12.13.2/32 dev c0
+c ip -6 addr add 2606:4700:ffaa::2/128 dev c0 nodad
+ip route add 11.12.13.2 dev left
+ip -6 route add 2606:4700:ffaa::2 dev left
+python3 - <<'PY'
+import hashlib,json,sqlite3,time
+with sqlite3.connect("/var/lib/vps-security-v4/state.db") as db:
+    def store(k,nets):
+        t=int(time.time())
+        raw=json.dumps(dict(fetched=t,published=t,nets=nets,credit="test fixture"),separators=(',',':'))
+        db.execute("INSERT OR REPLACE INTO kv VALUES(?,?,?)",("feed-"+k,raw,hashlib.sha256(raw.encode()).hexdigest()))
+    store('AS31898',['11.12.13.0/24','2606:4700:ffaa::/48'])
+    store('DROP4',['11.12.13.3/32'])
+    store('DROP6',['2606:4700:ffaa::3/128'])
+PY
+v online --commit
+v service host/tcp/443 --skip AS31898 --commit
+v service dnat/tcp/443 --skip AS31898 --commit
+v service host/udp/443 --observe on --commit
+c ip addr add 11.12.13.3/32 dev c0
+c ip -6 addr add 2606:4700:ffaa::3/128 dev c0 nodad
+ip route add 11.12.13.3 dev left
+ip -6 route add 2606:4700:ffaa::3 dev left
+udp_path(){
+  python3 - "$client" "$src" "$web" "$1" <<'PY'
+import socket,subprocess,sys
+pid,src,dst,expect=sys.argv[1:]
+family=socket.AF_INET6 if ':' in dst else socket.AF_INET
+with socket.socket(family, socket.SOCK_DGRAM) as sock:
+    sock.bind((dst,443))
+    sock.settimeout(1)
+    subprocess.run(["nsenter","-n","-t",pid,"--","python3","-c",
+        "import socket,sys;s=socket.socket(int(sys.argv[1]),socket.SOCK_DGRAM);s.bind((sys.argv[2],int(sys.argv[4])));s.sendto(b'test',(sys.argv[3],443))",
+        str(int(family)),src,dst,"53212" if expect=="pass" else "53213"],check=True)
+    try:
+        data,peer=sock.recvfrom(16)
+        assert data==b"test" and peer[0]==src and expect=="pass"
+    except socket.timeout:
+        assert expect=="drop"
+PY
+}
+test_path(){
+  local result probe_ip=$2
+  if c nc -s "$probe_ip" -w 1 -z "$3" "$4"; then result=pass; else result=drop; fi
+  if [[ $result != "$1" ]];then echo "Expected $1 for $probe_ip -> $3 $4, got $result";exit 1;fi
+}
+for family in 4 6;do
+  if [[ $family == 4 ]];then
+    dst=198.18.1.1; web=198.18.1.3; src=11.12.13.2; both=11.12.13.3
+  else
+    dst=2001:db8:1::1; web=2001:db8:1::3; src=2606:4700:ffaa::2; both=2606:4700:ffaa::3
+  fi
+  test_path drop "$src" "$dst" 8080
+  test_path pass "$src" "$web" 443
+  test_path pass "$src" "$dst" 443
+  test_path drop "$both" "$web" 443
+  test_path drop "$both" "$dst" 443
+  v check "$src" --port 8080 | grep '"reason":"AS31898"'
+  v check "$src" --dnat |grep '"policy_action":"no-match"' |grep '"excluded_feeds":\["AS31898"\]'
+  v check "$both" --dnat |grep '"reason":"DROP'
+  v check "$src" --udp |grep '"policy_action":"observe"'
+  v check "$src" --udp --dnat |grep outside-scope
+  udp_path pass
+  v status |python3 -c 'import json,sys;c=json.load(sys.stdin)["entry_counters"]["host/udp/443"];assert c["action"]=="observe" and c["packets"]==1,c'
+  v service host/udp/443 --observe off --commit
+  udp_path drop
+  v status |python3 -c 'import json,sys;c=json.load(sys.stdin)["entry_counters"]["host/udp/443"];assert c["action"]=="drop" and c["packets"]==1,c'
+  v service host/udp/443 --observe on --commit
+  v list block add "$src"
+  test_path drop "$src" "$web" 443
+  test_path drop "$src" "$dst" 443
+  v list block del "$src"
+  v list allow add "$both" --entry host/tcp/443
+  test_path pass "$both" "$web" 443
+  test_path drop "$both" "$dst" 443
+  v list block add "$src" --entry dnat/tcp/443
+  test_path pass "$src" "$web" 443
+  test_path drop "$src" "$dst" 443
+  v service dnat/tcp/443 --observe on --commit
+  test_path pass "$src" "$dst" 443
+  v service dnat/tcp/443 --observe off --commit
+  v health
+  echo "PASS IPv$family real ingress isolation / local exception / AS + DROP overlap / translation"
+done

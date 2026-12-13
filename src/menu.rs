@@ -8,58 +8,58 @@ type Group = (
 );
 const GROUPS: [Group; 6] = [
     (
-        "IP 查询与解封",
-        "IP access",
-        [
-            (18, "查 IP 拦截原因", "Explain IP"),
-            (5, "查看限时名单", "Timed entries"),
-            (14, "临时封禁 IP", "Ban IP"),
-            (15, "解除临时封禁", "Unban IP"),
-            (23, "临时信任 SSH", "SSH trust"),
-        ],
-    ),
-    (
-        "防护设置",
-        "Protection",
-        [
-            (25, "选择主机或容器", "Host / container"),
-            (27, "切换观察与拦截", "Observe / block"),
-            (16, "选择防护等级", "Preset"),
-            (20, "设置内核加固", "Kernel hardening"),
-            (24, "尝试修复", "Repair rules"),
-        ],
-    ),
-    (
-        "状态与报告",
+        "状态与诊断",
         "Diagnostics",
         [
             (1, "健康检查", "Health"),
-            (2, "安全评分", "Security score"),
-            (3, "主机巡检", "Host audit"),
+            (18, "查 IP 拦截原因", "Explain IP"),
             (4, "今日报告", "Daily report"),
-            (8, "SSH 登录记录", "SSH events"),
+            (24, "尝试修复", "Repair rules"),
+            (13, "执行高级命令", "Advanced command"),
         ],
     ),
     (
-        "名单与通知",
-        "Feeds and alerts",
+        "服务防护",
+        "Protection",
+        [
+            (25, "服务与转发范围", "Service scope"),
+            (16, "选择防护等级", "Preset"),
+            (27, "切换观察与拦截", "Observe / block"),
+            (23, "临时信任 SSH", "SSH trust"),
+            (15, "解除临时封禁", "Unban IP"),
+        ],
+    ),
+    (
+        "名单与来源",
+        "Lists and feeds",
         [
             (17, "编辑黑白名单", "Allow / block"),
+            (14, "临时封禁 IP", "Ban IP"),
+            (5, "查看限时名单", "Timed entries"),
             (6, "刷新在线名单", "Refresh feeds"),
             (26, "启用默认名单", "Default feeds"),
-            (10, "查看通知状态", "Alert status"),
-            (19, "设置 Telegram", "Set up Telegram"),
         ],
     ),
     (
-        "策略与历史",
-        "Policy",
+        "主机审计",
+        "Host and policy",
         [
+            (2, "安全评分", "Security score"),
+            (3, "巡检与审计基线", "Host audit"),
+            (20, "设置内核加固", "Kernel hardening"),
             (7, "导出当前策略", "Export policy"),
             (21, "导入策略文件", "Import policy"),
+        ],
+    ),
+    (
+        "事件与通知",
+        "Events and alerts",
+        [
+            (8, "SSH 登录记录", "SSH events"),
+            (10, "查看通知状态", "Alert status"),
+            (19, "设置 Telegram", "Set up Telegram"),
             (9, "查看历史版本", "Policy history"),
             (22, "回退策略", "Restore policy"),
-            (13, "执行高级命令", "Advanced command"),
         ],
     ),
     (
@@ -208,7 +208,10 @@ fn home(v: &Value, en: bool, services: &str, mode: &str, trend: &str) {
             flag("telegram"),
             v["active_entries"]
         );
-        println!("  检测服务  {services}    距上次深检 {age}");
+        println!(
+            "  检测服务 {services}  ·  独立入口 {}  ·  上次深检 {age} 前",
+            v["entry_count"]
+        );
         println!(
             "  每日丢包  {trend}    重载后丢包 {}  ·  观察命中 {}",
             v["drops_since_reload"], v["observed_since_reload"]
@@ -399,7 +402,24 @@ pub fn menu(db: &Db, lang: &str) -> Result<()> {
         let line = match choice.as_str() {
             "1" => "health".into(),
             "2" => "score".into(),
-            "3" => "audit".into(),
+            "3" => {
+                let status = Command::new(&exe)
+                    .arg("--lang")
+                    .arg(lang)
+                    .arg("audit")
+                    .status()?;
+                if status.success()
+                    && ask(label(
+                        "保存当前状态为新的对比基线？[y/N]",
+                        "Record a new baseline? [y/N]",
+                    ))?
+                    .eq_ignore_ascii_case("y")
+                {
+                    "audit --record".into()
+                } else {
+                    continue;
+                }
+            }
             "4" => "report".into(),
             "5" => "bans".into(),
             "6" => "refresh".into(),
@@ -448,13 +468,17 @@ pub fn menu(db: &Db, lang: &str) -> Result<()> {
             }
             "14" | "23" => {
                 let ip = ask("IP")?;
-                if ip.is_empty() {
+                if ip.parse::<std::net::IpAddr>().is_err() {
                     continue;
                 }
                 let time = ask(label(
                     "时长，例如 30m 或 1h，回车默认 1h",
                     "Duration e.g. 30m [1h]",
                 ))?;
+                if !time.is_empty() && duration(&time).is_err() {
+                    ask(label("时长无效，回车返回", "Invalid duration. Return"))?;
+                    continue;
+                }
                 format!(
                     "{} {ip} --for {}",
                     if choice == "14" { "ban" } else { "trust" },
@@ -463,7 +487,7 @@ pub fn menu(db: &Db, lang: &str) -> Result<()> {
             }
             "15" => {
                 let ip = ask("IP")?;
-                if ip.is_empty() {
+                if ip.parse::<std::net::IpAddr>().is_err() {
                     continue;
                 }
                 let kind = pick!(
@@ -475,10 +499,23 @@ pub fn menu(db: &Db, lang: &str) -> Result<()> {
             }
             "18" => {
                 let ip = ask("IP")?;
-                if ip.is_empty() {
+                if ip.parse::<std::net::IpAddr>().is_err() {
                     continue;
                 }
-                let port = ask(label("TCP 端口，回车默认 443", "TCP port [443]"))?;
+                let port = ask(label(
+                    "端口，例如 443 或 udp/53，回车默认 TCP 443",
+                    "Port or udp/53 [443]",
+                ))?;
+                let (udp, num) = port
+                    .strip_prefix("udp/")
+                    .map_or(("", port.as_str()), |p| ("--udp", p));
+                if !(port.is_empty() || num.parse::<u16>().is_ok_and(|n| n > 0)) {
+                    ask(label(
+                        "IP 或端口无效，回车返回",
+                        "Invalid IP or port. Return",
+                    ))?;
+                    continue;
+                }
                 let dnat = if summary
                     .as_ref()
                     .is_ok_and(|v| v["configured"] == true && v["mode"] != "host")
@@ -491,8 +528,8 @@ pub fn menu(db: &Db, lang: &str) -> Result<()> {
                     false
                 };
                 format!(
-                    "check {ip} --port {} {}",
-                    if port.is_empty() { "443" } else { &port },
+                    "check {ip} --compare {udp} --port {} {}",
+                    if port.is_empty() { "443" } else { num },
                     if dnat { "--dnat" } else { "" }
                 )
             }
@@ -505,14 +542,6 @@ pub fn menu(db: &Db, lang: &str) -> Result<()> {
                 )
             ),
             "24" => "health --repair".into(),
-            "27" => format!(
-                "observe {}",
-                pick!(
-                    "1 只观察，停止拦截   2 实际拦截",
-                    "1 Observe only   2 Enforce",
-                    ["on", "off"]
-                )
-            ),
             "28" => {
                 let status = Command::new(&exe)
                     .args(["--json", "update", "--check"])
@@ -565,12 +594,20 @@ pub fn menu(db: &Db, lang: &str) -> Result<()> {
                     _ => continue,
                 }
             }
-            "16" | "17" | "20" | "21" | "22" | "25" | "26" => {
+            "16" | "17" | "20" | "21" | "22" | "25" | "26" | "27" => {
                 let mut args: Vec<String> = match choice.as_str() {
+                    "27" => vec![
+                        "observe".into(),
+                        pick!(
+                            "1 只观察，停止拦截   2 实际拦截",
+                            "1 Observe   2 Enforce",
+                            ["on", "off"]
+                        ),
+                    ],
                     "16" => vec![
                         "profile".into(),
                         pick!(
-                            "1 轻量   2 标准，含 SSH 限速   3 严格，含自动封禁与加固",
+                            "1 轻量   2 标准，含 SSH 限速   3 严格，含 SSH 自动封禁",
                             "1 Light   2 Standard   3 Strict",
                             ["light", "standard", "strict"]
                         ),
@@ -587,40 +624,133 @@ pub fn menu(db: &Db, lang: &str) -> Result<()> {
                             "IP 或网段，多个用空格或逗号分隔",
                             "IP / CIDR (space or comma separated)",
                         ))?;
+                        if addresses.is_empty() {
+                            continue;
+                        }
+                        if addresses.split_whitespace().any(|a| a.starts_with('-')) {
+                            ask(label(
+                                "请输入 IP 或网段，回车返回",
+                                "Expected IP / CIDR. Return",
+                            ))?;
+                            continue;
+                        }
                         args.extend(addresses.split_whitespace().map(str::to_owned));
+                        let entry = ask(label(
+                            "限定入口，如 host/tcp/443 或 dnat/udp/53，回车表示全局",
+                            "Entry or Enter for global",
+                        ))?;
+                        if !entry.is_empty() {
+                            if entry.parse::<ingress::Entry>().is_err() {
+                                ask(label("入口无效，回车返回", "Invalid entry. Return"))?;
+                                continue;
+                            }
+                            args.extend(["--entry".into(), entry]);
+                        }
                         args
                     }
                     "20" => vec![
                         "harden".into(),
                         pick!("1 开启   2 关闭", "1 Enable   2 Disable", ["on", "off"]),
                     ],
-                    "21" => vec!["apply".into(), ask(label("TOML 文件路径", "TOML path"))?],
+                    "21" => {
+                        let file = ask(label("TOML 文件路径", "TOML path"))?;
+                        if file.is_empty() || file.starts_with('-') {
+                            continue;
+                        }
+                        vec!["apply".into(), file]
+                    }
                     "22" => vec!["revert".into(), ask(label("历史编号", "Revision"))?],
                     "25" => {
-                        let kind = pick!(
-                            "1 普通主机   2 Docker   3 Podman   4 自动识别",
-                            "1 Host   2 Docker   3 Podman   4 Auto",
-                            ["host", "docker", "podman", "auto"]
-                        );
-                        let mut args = vec!["scope".into(), kind.clone()];
-                        if kind != "host" {
-                            let ports = ask(label(
-                                "TCP 转发端口，逗号分隔。回车保留，首次默认 80,443",
-                                "TCP ports, comma separated. Enter to keep or default 80,443",
-                            ))?;
-                            if !ports.is_empty() {
-                                args.extend(["--ports".into(), ports]);
-                            }
+                        let view = Command::new(&exe)
+                            .arg("--lang")
+                            .arg(lang)
+                            .arg("service")
+                            .status()?;
+                        if !view.success() {
+                            ask(label("回车返回", "Return"))?;
+                            continue;
                         }
-                        args
+                        let action = pick!(
+                            "1 主机或容器范围   2 设置入口   3 删除入口   4 查看入口计数",
+                            "1 Scope   2 Edit   3 Remove   4 Counters",
+                            ["scope", "edit", "remove", "counters"]
+                        );
+                        if action == "counters" {
+                            Command::new(&exe)
+                                .arg("--lang")
+                                .arg(lang)
+                                .arg("status")
+                                .status()?;
+                            ask(label("回车返回", "Return"))?;
+                            continue;
+                        }
+                        if action != "scope" {
+                            let key = ask(label(
+                                "入口，如 host/tcp/443 或 dnat/udp/53",
+                                "Entry e.g. host/tcp/443 or dnat/udp/53",
+                            ))?;
+                            if key.parse::<ingress::Entry>().is_err() {
+                                ask(label("入口无效，回车返回", "Invalid entry. Return"))?;
+                                continue;
+                            }
+                            let mut args = vec!["service".into(), key];
+                            if action == "remove" {
+                                args.push("--remove".into());
+                            } else {
+                                let skip = ask(label(
+                                    "跳过的来源，如 AS31898，逗号分隔。none 全部恢复，回车保留",
+                                    "Skip sources, comma separated. none resets, Enter keeps",
+                                ))?;
+                                if skip.starts_with('-') {
+                                    ask(label("来源无效，回车返回", "Invalid source. Return"))?;
+                                    continue;
+                                }
+                                if !skip.is_empty() {
+                                    args.extend(["--skip".into(), skip]);
+                                }
+                                let obs = ask(label(
+                                    "1 此入口只观察   2 跟随全局   回车保留",
+                                    "1 Observe only   2 Inherit   Enter to keep",
+                                ))?;
+                                match obs.as_str() {
+                                    "1" => args.extend(["--observe".into(), "on".into()]),
+                                    "2" => args.extend(["--observe".into(), "off".into()]),
+                                    "" => {}
+                                    _ => {
+                                        ask(label("选项无效，回车返回", "Invalid choice. Return"))?;
+                                        continue;
+                                    }
+                                }
+                            }
+                            args
+                        } else {
+                            let kind = pick!(
+                                "1 普通主机   2 Docker   3 Podman   4 自动识别",
+                                "1 Host   2 Docker   3 Podman   4 Auto",
+                                ["host", "docker", "podman", "auto"]
+                            );
+                            let mut args = vec!["scope".into(), kind.clone()];
+                            if kind != "host" {
+                                let ports = ask(label(
+                                    "TCP 转发端口，逗号分隔。回车保留，首次默认 80,443",
+                                    "TCP ports, comma separated. Enter to keep or default 80,443",
+                                ))?;
+                                if !ports.is_empty() {
+                                    args.extend(["--ports".into(), ports]);
+                                }
+                            }
+                            args
+                        }
                     }
                     _ => vec!["online".into()],
                 };
-                if args
-                    .iter()
-                    .skip(1)
-                    .any(|a| a.starts_with('-') && a != "--ports")
-                {
+                if args.iter().skip(1).any(|a| {
+                    a.starts_with('-')
+                        && !matches!(
+                            a.as_str(),
+                            "--ports" | "--entry" | "--skip" | "--observe" | "--remove"
+                        )
+                }) {
                     continue;
                 }
                 let mut cmd = Command::new(&exe);
@@ -648,7 +778,7 @@ pub fn menu(db: &Db, lang: &str) -> Result<()> {
                 if choice != "17" {
                     args.push("--commit".into())
                 }
-                if matches!(choice.as_str(), "17" | "21" | "25" | "26") {
+                {
                     args.extend([
                         "--digest".into(),
                         doc["policy_digest"].as_str().context("no digest")?.into(),

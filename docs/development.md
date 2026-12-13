@@ -1,6 +1,6 @@
 # 构建与测试
 
-[返回首页](../README.md) · [版本说明](releases/v3.1.0.md)
+[返回首页](../README.md) · [版本说明](releases/v4.0.0.md)
 
 ## 构建当前源码
 
@@ -11,44 +11,67 @@ cargo build --release --locked
 ./target/release/vps-security --version
 ```
 
-## 在测试机启用
+## Windows 上用 WSL 开发
 
-需要 systemd、nftables 和 iproute2。下面的安装命令将写入程序并启用服务。已有 v3 策略会保留，不需要再次初始化。
+项目可以留在 Windows 盘。先在 WSL 安装上面的构建依赖、rsync 和 util-linux。用普通用户，在项目根目录的 PowerShell 中运行以下命令。示例使用 Ubuntu-24.04，发行版名称可用 `wsl.exe -l -q` 查看。
 
-```bash
-sudo ./target/release/vps-security install
+```powershell
+wsl.exe -d Ubuntu-24.04 -- bash scripts/wsl-dev.sh
+wsl.exe -d Ubuntu-24.04 -- bash scripts/wsl-dev.sh cargo build --release --locked
+wsl.exe -d Ubuntu-24.04 -- bash scripts/wsl-dev.sh cargo run --release --locked -- --version
 ```
 
-只在新主机运行下面的初始化命令。保留原 SSH，按终端提示在独立连接中确认。
+第一行默认运行 `cargo test --locked`。每次运行时，脚本先把源码、清单、测试和文档单向同步到 Linux 用户目录下的 `~/.cache/vps-security/ws-*/source`，再在副本中运行命令。每个检出目录有独立的构建缓存。Git 历史、环境文件和 Windows 构建产物不会同步。
 
-```bash
-sudo --preserve-env=SSH_CONNECTION /usr/local/sbin/vps-security init --safe
-```
+**编辑和提交仍在原目录完成。** 副本中的修改不会写回，下一次同步会覆盖。检查格式用 `cargo fmt --all --check`。此入口用于本地开发，VPS 安装仍按[安装指南](install.md)操作。
 
-本地构建的哈希通常不同于正式发布文件。正式安装器不会覆盖未知二进制文件。
+## 在隔离 Linux 上验收
 
-## 验证与 CI
+仅在可丢弃的测试机中运行。宿主机需 Rust、musl 工具链、Python 3、ShellCheck、nftables、iproute2、util-linux、netcat-openbsd 与 GNU time。流量测试会检查私有网络和挂载命名空间。安装器模拟测试以普通用户运行，需要 systemd，目标路径须未安装程序。
 
 ```bash
 cargo fmt --all --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
-cargo build --locked --release
+shellcheck scripts/*.sh tests/installer.sh tests/boot.sh tests/runtime.sh
 bash tests/installer.sh
-sudo bash tests/traffic.sh target/release/vps-security
-sudo bash tests/regression.sh target/release/vps-security
-sudo env VPS_BENCH=1 bash tests/regression.sh target/release/vps-security
-bash tests/boot.sh target/release/vps-security ubuntu
+target="$(uname -m)-unknown-linux-musl"
+rustup target add "$target"
+CC=musl-gcc cargo build --release --locked --target "$target"
+app="target/$target/release/vps-security"
+sudo bash tests/traffic.sh "$app"
+sudo bash tests/regression.sh "$app"
+sudo env VPS_BENCH=1 bash tests/regression.sh "$app"
+sudo env VPS_BENCH=1 VPS_MIXED=1 bash tests/regression.sh "$app"
 ```
 
-在可丢弃的 Linux 测试机运行。流量和故障测试使用独立命名空间，需 root、unshare、nft、iproute2、netcat-openbsd、Python 3、GNU time。安装器测试以普通用户运行，模拟验证失败并拦截提权。整机测试需普通用户、QEMU、cloud-localds、SSH、curl 和可用网络，参数可选 `debian`、`ubuntu` 或 `opensuse`。它只在临时客机中安装、重启和卸载。
+流量测试用独立客户端和服务端，通过 veth 发起真实 IPv4 和 IPv6 连接。数据是隔离的合成样例，不向公网中的示例地址发送探测。普通单元测试跳过的内核用例由 [CI 的 quality 作业](../.github/workflows/ci.yml) 在单独的空命名空间执行。
 
-[CI](../.github/workflows/ci.yml) 包含 Rust 质量检查、依赖审计、AMD64 与 ARM64 原生构建、双栈流量、故障注入及性能数据。容器覆盖 Debian 12/13、Ubuntu 22.04/24.04/26.04、openSUSE Leap 16.0/16.1。另用三种 x86_64 系统镜像验证 systemd 和远程回滚。压测使用 10 万个合成 IPv6 地址、并发深检及 200 次临时封禁，输出 JSON。云盘、CPU 配额和内核版本均会影响结果。
+两种压测各有 10 万条记录，一种是 IPv6 主机地址，一种混合 IPv4、IPv6、主机、网段和 8 个入口。记录全量加载、状态、预览、逐项删除、巡检和并发深检时 200 次临时封禁。巡检峰值只反映单次子进程。比较版本时固定机器、磁盘、工具链和负载，交替跑至少五轮并保留原始 JSON。命名空间中的 tmpfs 数据不能作为真实云盘性能或长稳承诺。
 
-[发布工作流](../.github/workflows/release.yml) 仅由版本标签触发，复用通过测试的二进制，生成 SPDX SBOM、校验清单及构建来源证明。详见 [v3.1.0 变更](releases/v3.1.0.md)和 [v3.0.0 说明](releases/v3.0.0.md)。
+## 整机与运行时
 
-## 如何复测版本切换
+整机需要普通用户、QEMU、cloud-localds、SSH、curl 和网络。可传入第三个参数作为预先校验过的本地 qcow2 镜像绝对路径。只在临时客机里写系统、重启和卸载。
 
-`tests/boot.sh` 的第三个参数可传入已核验的客机镜像绝对路径。第四个参数可传入官方 v3.0.0 AMD64 文件。脚本校验旧文件后，在临时客机里验证规则异常时自动恢复、正常升级和程序回退。每次提交的常规测试无需下载旧版。
+```bash
+VPS_SMALL=1 bash tests/boot.sh "$app" ubuntu
+VPS_RUNTIME=docker bash tests/boot.sh "$app" ubuntu
+VPS_RUNTIME=podman bash tests/boot.sh "$app" ubuntu
+```
 
-`tests/fixtures/v3.0.0.sigstore.json` 是本项目公开发布工作流的实际构建证明。单元测试使用内置公共信任根离线验签，并验证错误架构、错误提交、错误标签、错误摘要和被修改的签名会被拒绝。
+客机验证初装、无效证明拒绝、文件冲突、重复运行、独立 SSH 确认、撤销、恢复进程重启后等待满 120 秒、未确认重启、限时名单、状态快照及卸载清理。开发构建没有发行签名，负例通过后只在客机内的安装器副本中替换验签调用。正式安装器没有跳过验签选项。1 核 512 MiB 客机还会实际加载含 10 万条手工记录的待确认策略，在确认倒计时中重启恢复进程，然后验证超时撤销。运行时场景额外安装 Docker 或 Podman，从发行版静态 BusyBox 创建临时镜像，用独立网络客户端测试两个发布端口。
+
+## CI 与发布条件
+
+| 作业 | 验证范围 |
+| --- | --- |
+| quality、audit | Rust、脚本、安装器、内核测试和依赖审计 |
+| build | AMD64 和 ARM64 原生静态构建、流量、故障和两组性能数据 |
+| distributions | 双架构容器矩阵，Debian 12/13、Ubuntu 22.04/24.04/26.04、openSUSE Leap 16.0/16.1 |
+| systemd | x86_64 的 Debian、Ubuntu、openSUSE 及 ARM64 Ubuntu 客机。另测 1 核 512 MiB、Docker 和 Podman |
+
+此表是配置范围。每项结果以对应提交的 CI 日志为准。容器共用宿主机内核，不替代整机测试。
+
+[发布工作流](../.github/workflows/release.yml) 由版本标签触发。候选标签形如 `v4.0.0-rc.1`，只生成预发布，不作为最新正式版。正式标签须与 Cargo 版本一致。复用测试产物，签发构建证明并嵌入安装器，实际执行离线验签，生成 SPDX 清单和 SHA256SUMS。发布后检查不可变状态、回读附件、核对来源和公开下载地址。
+
+发布前还要查看候选版两架构结果及低配长稳记录。出现入口串用、诊断与实际包处理不符、恢复失败、篡改外部资源、验签失败等情况时停止发布。

@@ -7,7 +7,7 @@ trap 'rm -f -- "$sandbox"/{elevated,seen,install.sh,trace,broken,vps-security-{x
 export sandbox TMPDIR="$sandbox"
 export revision=1111111111111111111111111111111111111111
 for a in x86_64 aarch64; do printf 'fixture %s' "$a" >"$sandbox/vps-security-$a-linux-musl";done
-bash scripts/prepare-installer.sh v3.0.1 "$revision" "$sandbox"
+bash scripts/prepare-installer.sh v4.0.1 "$revision" "$sandbox" "$sandbox/vps-security-x86_64-linux-musl"
 script="$sandbox/install.sh"
 sudo(){ touch "$sandbox/elevated";return 1; }
 uname(){ case "$1" in -s) echo Linux;; -m) echo "$arch";; *) return 1;; esac; }
@@ -25,22 +25,11 @@ curl(){
     case "$1" in -o) dest=$2;shift;; esac
     shift
   done
-  [[ $1 == "https://github.com/baispig/vps-security/releases/download/v3.0.1/vps-security-$arch-linux-musl" ]]
+  [[ $1 == "https://github.com/baispig/vps-security/releases/download/v4.0.1/vps-security-$arch-linux-musl" ]]
   cp "$sandbox/vps-security-$arch-linux-musl" "$dest"
   if [[ $fault == hash ]]; then echo tampered >>"$dest"; fi
 }
-gh(){
-  echo "$1" >>"$sandbox/seen"
-  case "$1 $2" in
-    "api repos/baispig/vps-security/releases/tags/v3.0.1")
-      [[ $fault == mutable ]] && echo false || echo true;;
-    "attestation verify")
-      [[ "$*" == *"--source-ref refs/tags/v3.0.1"* && "$*" == *"--source-digest $revision"* && "$*" == *"--signer-workflow baispig/vps-security/.github/workflows/release.yml"* ]] || exit 32
-      [[ $fault != signature ]];;
-    *) exit 33;;
-  esac
-}
-export -f sudo uname gh nft curl
+export -f sudo uname nft curl
 export fault=none arch=x86_64
 # The mocked sudo always refuses. Its marker must only appear after validation.
 attempt(){
@@ -52,8 +41,8 @@ bash "$script" --help >/dev/null
 bash "$script" --check >/dev/null
 test ! -e "$sandbox/elevated"
 test ! -e "$sandbox/seen"
-for fault in transport hash mutable signature; do
-  attempt --verify
+for fault in transport hash; do
+  attempt
   test ! -e "$sandbox/elevated"
 done
 fault=none
@@ -61,9 +50,6 @@ for arch in x86_64 aarch64; do
   attempt
   test -f "$sandbox/elevated"
   [[ $(cat "$sandbox/seen") == curl ]]
-  attempt --verify
-  test -f "$sandbox/elevated"
-  grep -qx attestation "$sandbox/seen"
   attempt --binary "$sandbox/vps-security-$arch-linux-musl" --offline
   test -f "$sandbox/elevated"
   test ! -s "$sandbox/seen"
@@ -99,4 +85,4 @@ for fault in dns partial ok; do
   esac
   test ! -e "$sandbox/elevated"
 done
-echo 'PASS installer checks, both architectures, pinned files and optional provenance before sudo'
+echo 'PASS installer checks, both architectures, pinned files before sudo and partial downloads'

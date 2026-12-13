@@ -17,9 +17,9 @@ mod model;
 mod netlink;
 use db::Db;
 use model::*;
-const ROOT: &str = "/var/lib/vps-security-v3";
-const TOKEN: &str = "/etc/vps-security-v3/telegram.json";
-const SYSCTL: &str = "/etc/sysctl.d/94-vps-security-v3.conf";
+const ROOT: &str = "/var/lib/vps-security-v4";
+const TOKEN: &str = "/etc/vps-security-v4/telegram.json";
+const SYSCTL: &str = "/etc/sysctl.d/94-vps-security-v4.conf";
 fn now() -> i64 {
     time::OffsetDateTime::now_utc().unix_timestamp()
 }
@@ -93,7 +93,7 @@ mod kernel_tests {
                 until: now() + 60,
             };
             firewall::timed(&b, false)?;
-            let data = capture("nft", &["list", "table", "inet", "vps_guard3"]).unwrap();
+            let data = capture("nft", &["list", "table", "inet", "vps_guard4"]).unwrap();
             assert!(data.contains(addr), "{data}");
             assert_eq!(firewall::status(&s)?, "enforce");
             b.until += 300;
@@ -131,6 +131,7 @@ mod kernel_tests {
 mod feeds;
 mod guard;
 mod host;
+mod ingress;
 mod menu;
 mod monitor;
 mod policy;
@@ -182,7 +183,11 @@ enum Action {
     /// 输出默认策略 / Print default TOML
     Template,
     /// 预览 TOML 文件 / Preview policy
-    Plan { file: String },
+    Plan {
+        file: String,
+        #[arg(long)]
+        accept_dshield: bool,
+    },
     /// 导入策略，默认预览 / Apply reviewed TOML
     Apply {
         file: String,
@@ -207,6 +212,8 @@ enum Action {
         #[arg(long)]
         /// 强制开启 120 秒确认与回滚
         safe: bool,
+        #[arg(long)]
+        digest: Option<String>,
     },
     /// 批量修改黑白名单 / Edit address lists
     #[command(
@@ -220,6 +227,8 @@ enum Action {
         #[arg(required = true, value_delimiter = ',')]
         /// 一个或多个 IP / CIDR，可用空格或逗号分隔
         cidr: Vec<String>,
+        #[arg(long)]
+        entry: Option<ingress::Entry>,
         #[arg(long, help = "仅预览，不应用")]
         preview: bool,
         #[arg(long)]
@@ -253,11 +262,17 @@ enum Action {
         #[arg(long)]
         /// 应用已预览的变更
         commit: bool,
+        #[arg(long)]
+        digest: Option<String>,
     },
     /// 观察开关，off 开始拦截 / Toggle observation
     Observe {
         #[arg(value_parser=["on","off"])]
         mode: String,
+        #[arg(long)]
+        commit: bool,
+        #[arg(long)]
+        digest: Option<String>,
     },
     /// 更新 SSH 管理地址 / Rotate SSH exemption
     Rotate,
@@ -286,6 +301,8 @@ enum Action {
         #[arg(long)]
         /// 应用已预览的变更
         commit: bool,
+        #[arg(long)]
+        digest: Option<String>,
     },
     /// 限时封禁 IP / Temporarily block an IP
     Ban {
@@ -313,13 +330,37 @@ enum Action {
     Bans,
     /// 查看 SSH 事件 / View SSH events
     Events,
-    /// 诊断 IP、端口与命中原因 / Explain a TCP decision
+    /// 按入口设置来源和局部名单，默认预览。无参数列出全部入口
+    Service {
+        /// host/tcp/443 或 dnat/udp/53
+        entry: Option<ingress::Entry>,
+        #[arg(
+            long,
+            value_delimiter = ',',
+            requires = "entry",
+            conflicts_with = "remove"
+        )]
+        skip: Option<Vec<String>>,
+        #[arg(long,requires="entry",conflicts_with="remove",value_parser=["on","off"])]
+        observe: Option<String>,
+        #[arg(long, requires = "entry")]
+        remove: bool,
+        #[arg(long, requires = "entry")]
+        commit: bool,
+        #[arg(long, requires = "commit")]
+        digest: Option<String>,
+    },
+    /// 诊断可见来源、端口和协议 / Explain an ingress decision
     Check {
         ip: IpAddr,
         #[arg(long, default_value_t = 443)]
         port: u16,
         #[arg(long)]
         dnat: bool,
+        #[arg(long)]
+        udp: bool,
+        #[arg(long)]
+        compare: bool,
     },
     /// 快速查看状态 / Show status
     Status,
@@ -344,7 +385,7 @@ enum Action {
     Telegram { action: String },
     /// 打开交互菜单 / Open dashboard
     Menu,
-    /// 免登录检查或升级稳定版 / Update to stable v3
+    /// 免登录检查或升级稳定版 / Update to stable v4
     Update {
         version: Option<String>,
         #[arg(long, help = "只检查是否有更新")]
@@ -361,6 +402,8 @@ enum Action {
     },
     #[command(hide = true)]
     Worker { source: String },
+    #[command(hide = true)]
+    VerifyBuild { tag: String, commit: String },
     #[command(hide = true)]
     Boot,
     #[command(hide = true)]
@@ -386,16 +429,38 @@ fn detect_mode(mode: &str) -> String {
 fn edit_policy(
     db: &Db,
     old: State,
-    mut p: Policy,
+    p: Policy,
     commit: bool,
     safe: bool,
     digest: Option<String>,
 ) -> Result<Value> {
-    p.normalize();
-    if let Some(d) = digest {
-        ensure!(p.digest(old.generation)? == d, "策略已变化，请重新预览");
+    policy_change(db, Some(old), p, commit, safe, false, digest)
+}
+fn preview_change(db: &Db, old: Option<&State>, state: &State, safe: bool) -> Result<Value> {
+    let mut doc = policy::preview(old, state)?;
+    if safe {
+        doc["remote_confirmation"] = json!(true);
     }
-    policy_change(db, Some(old), p, commit, safe, false)
+    if let Some((ip, port)) = peer() {
+        let path = ingress::Entry {
+            forward: false,
+            udp: false,
+            port,
+        };
+        let effect = ingress::explain(state, &db.bans()?, ip, path);
+        doc["management"] =
+            json!({"entry":path,"action":effect["policy_action"],"reason":effect["reason"]});
+    }
+    if old.is_some_and(|s| s.policy.harden) != state.policy.harden {
+        let previous: host::Baseline = db.get("sysctl")?.unwrap_or_default();
+        let target = host::plan(&previous, state.policy.harden)?;
+        doc["sysctl"] = if state.policy.harden {
+            json!(target.after)
+        } else {
+            json!(previous.before)
+        };
+    }
+    Ok(doc)
 }
 fn policy_change(
     db: &Db,
@@ -404,13 +469,12 @@ fn policy_change(
     commit: bool,
     safe: bool,
     accept: bool,
+    digest: Option<String>,
 ) -> Result<Value> {
     policy::ready(db)?;
     let base = old.as_ref().map_or(0, |s| s.generation);
     p.normalize();
-    if !commit {
-        return policy::preview(old.as_ref(), &p);
-    }
+    p.validate()?;
     if p.dshield && !accept && !old.as_ref().is_some_and(|s| s.policy.dshield) {
         bail!("review DShield noncommercial terms; add --accept-dshield")
     }
@@ -424,6 +488,12 @@ fn policy_change(
         let _guard = db::named_lock("feeds")?;
         feeds::build(db, p, old.as_ref(), None)?
     };
+    if !commit {
+        return preview_change(db, old.as_ref(), &state, safe);
+    }
+    if let Some(d) = digest {
+        ensure!(d == state.digest(base)?, "策略或名单快照已变化，请重新预览");
+    }
     policy::stage(db, state, base, false, safe)
 }
 fn summary(db: &Db) -> Result<Value> {
@@ -439,14 +509,29 @@ fn summary(db: &Db) -> Result<Value> {
         );
         return Ok(
             json!({"configured":false,"sampled_at":now(),"verification":"unconfigured",
-            "retry":db.get::<feeds::Retry>("feed-retry")?,"prefetched":db.has("prefetched")?}),
+            "retry":feeds::soonest(db)?,"source_errors":feeds::retries(db)?,"prefetched":db.has("prefetched")?}),
         );
     };
     let s = &h.policy;
     let firewall = firewall::structure(&h)?;
-    let (drops, obs) = match firewall {
-        "enforce" | "observe" => firewall::counters()?,
-        _ => (0, 0),
+    let mut counts = serde_json::Map::new();
+    let (drops, obs) = if matches!(firewall, "enforce" | "observe") {
+        let map = netlink::packet_counts()?;
+        for (entry, path) in ingress::profiles(s) {
+            let n = map
+                .get(&format!("count_{}", path.id))
+                .context("missing service counter")?;
+            counts.insert(
+                entry,
+                json!({"packets":n,"action":if path.observe{"observe"}else{"drop"}}),
+            );
+        }
+        (
+            *map.get("dropped").context("missing drop counter")?,
+            *map.get("observed").context("missing observation counter")?,
+        )
+    } else {
+        (0, 0)
     };
     let last = db.get::<Value>("last-check")?.unwrap_or(Value::Null);
     let verification = if !matches!(firewall, "observe" | "enforce") {
@@ -471,7 +556,7 @@ fn summary(db: &Db) -> Result<Value> {
     "generation":h.generation,"mode":s.mode,"profile":s.profile,"guard":s.guard,"rate":s.rate,"harden":s.harden,"heal":s.heal,"ssh":s.ssh_port,
     "active_entries":db.count_bans()?,"drops_since_reload":drops,"observed_since_reload":obs,
     "feed_count":h.feeds,"stale_count":h.stale,"telegram":Path::new(TOKEN).exists(),"last_deep_check":last,"verification":verification,
-    "ports":s.ports,"sources":s.sources(),"retry":db.get::<feeds::Retry>("feed-retry")?,
+    "ports":s.ports,"entry_count":s.services.len(),"entry_counters":counts,"sources":s.sources(),"retry":feeds::soonest(db)?,"source_errors":feeds::retries(db)?,
     "next_refresh":db.get::<i64>("next-refresh")?,
     "receipt":db.get::<Value>("receipt")?});
     if pending.is_some() {
@@ -479,7 +564,7 @@ fn summary(db: &Db) -> Result<Value> {
     }
     Ok(view)
 }
-fn diagnose(db: &Db, ip: IpAddr, port: u16, forward: bool) -> Result<Value> {
+fn diagnose(db: &Db, ip: IpAddr, entry: ingress::Entry, compare: bool) -> Result<Value> {
     let candidate = db.get::<policy::Pending>("pending")?;
     let pending = candidate.is_some();
     let s = if let Some(p) = candidate {
@@ -488,11 +573,48 @@ fn diagnose(db: &Db, ip: IpAddr, port: u16, forward: bool) -> Result<Value> {
         db.state()?
     };
     let bans = db.bans()?;
-    let mut result = explain(&s, &bans, ip, port, forward);
+    let mut result = ingress::explain(&s, &bans, ip, entry);
+    if compare {
+        use ingress::Entry;
+        let mut entries = std::collections::BTreeSet::from([
+            entry,
+            Entry {
+                forward: false,
+                udp: false,
+                port: s.policy.ssh_port,
+            },
+            Entry {
+                forward: false,
+                udp: false,
+                port: 443,
+            },
+        ]);
+        entries.extend(s.policy.services.iter().map(|r| r.entry));
+        entries.extend(s.policy.ports.iter().map(|port| Entry {
+            forward: true,
+            udp: false,
+            port: *port,
+        }));
+        result["comparison"] = Value::Array(
+            entries
+                .into_iter()
+                .map(|e| ingress::explain(&s, &bans, ip, e))
+                .collect(),
+        );
+    }
     let actual = firewall::status(&s);
     let ok = matches!(&actual, Ok("observe" | "enforce"))
         && firewall::timed_matches(&bans).unwrap_or(false)
-        && (pending || db.generation()? == s.generation);
+        && !db.has("dirty")?
+        && (if pending {
+            db.get::<policy::Pending>("pending")?.is_some_and(|p| {
+                p.next.generation == s.generation
+                    && p.digest == s.digest(s.generation.saturating_sub(1)).unwrap_or_default()
+            })
+        } else {
+            !db.has("pending")? && db.generation()? == s.generation
+        });
+    result["checked_at"] = json!(now());
     result["kernel"] = json!(actual.unwrap_or("unknown"));
     result["verified"] = json!(ok);
     if !ok && !pending && db.generation()? == s.generation {
@@ -530,7 +652,7 @@ fn execute(db: &Db, act: Action, language: &str) -> Result<Value> {
                 language: language.into(),
                 ..Policy::default()
             };
-            if observe || heal {
+            if heal {
                 p.profile = "custom".into();
             }
             if p.mode != "host" {
@@ -547,15 +669,18 @@ fn execute(db: &Db, act: Action, language: &str) -> Result<Value> {
             if let Some(n) = ssh_port {
                 p.ssh_port = n;
             }
-            policy_change(db, None, p, true, safe, false)
+            policy_change(db, None, p, true, safe, false, None)
         }
-        Plan { file } => execute(
+        Plan {
+            file,
+            accept_dshield,
+        } => execute(
             db,
             Apply {
                 file,
                 commit: false,
                 safe: false,
-                accept_dshield: false,
+                accept_dshield,
                 digest: None,
             },
             language,
@@ -576,17 +701,15 @@ fn execute(db: &Db, act: Action, language: &str) -> Result<Value> {
             if let Some((ip, port)) = peer() {
                 p.admin = Some(ip);
                 p.ssh_port = port;
+            } else {
+                p.admin = old.as_ref().and_then(|s| s.policy.admin);
             }
             p.normalize();
-            if commit {
-                ensure!(
-                    digest.as_deref() == Some(p.digest(base)?.as_str()),
-                    "use plan first; missing or mismatched --digest"
-                )
-            }
-            policy_change(db, old, p, commit, safe, accept_dshield)
+            ensure!(!commit || digest.is_some(), "请先预览，提交时指定 --digest");
+            policy_change(db, old, p, commit, safe, accept_dshield, digest)
         }
         Profile {
+            digest,
             level,
             commit,
             safe,
@@ -594,7 +717,7 @@ fn execute(db: &Db, act: Action, language: &str) -> Result<Value> {
             let old = db.state()?;
             let mut p = old.policy.clone();
             p.preset(&level)?;
-            policy_change(db, Some(old), p, commit, safe, false)
+            policy_change(db, Some(old), p, commit, safe, false, digest)
         }
         Rotate => {
             let (ip, port) = peer().context("use an SSH login")?;
@@ -602,21 +725,27 @@ fn execute(db: &Db, act: Action, language: &str) -> Result<Value> {
             let mut p = old.policy.clone();
             p.admin = Some(ip);
             p.ssh_port = port;
-            policy_change(db, Some(old), p, true, true, false)
+            policy_change(db, Some(old), p, true, true, false, None)
         }
-        Harden { mode, commit } => {
+        Harden {
+            mode,
+            commit,
+            digest,
+        } => {
             let old = db.state()?;
             let mut p = old.policy.clone();
             p.harden = mode == "on";
-            p.profile = "custom".into();
-            policy_change(db, Some(old), p, commit, false, false)
+            policy_change(db, Some(old), p, commit, false, false, digest)
         }
-        Observe { mode } => {
+        Observe {
+            mode,
+            commit,
+            digest,
+        } => {
             let old = db.state()?;
             let mut p = old.policy.clone();
             p.observe = mode == "on";
-            p.profile = "custom".into();
-            policy_change(db, Some(old), p, true, false, false)
+            policy_change(db, Some(old), p, commit, false, false, digest)
         }
         Scope {
             mode,
@@ -649,15 +778,22 @@ fn execute(db: &Db, act: Action, language: &str) -> Result<Value> {
             kind,
             op,
             cidr,
+            entry,
             safe,
             preview,
             digest,
         } => {
             let old = db.state()?;
             let mut p = old.policy.clone();
+            let (allow, block) = if let Some(key) = entry {
+                let rule = ingress::rule_mut(&mut p, key);
+                (&mut rule.allow, &mut rule.block)
+            } else {
+                (&mut p.allow, &mut p.block)
+            };
             let list = match kind.as_str() {
-                "allow" => &mut p.allow,
-                "block" => &mut p.block,
+                "allow" => allow,
+                "block" => block,
                 _ => bail!("allow 或 block"),
             };
             let entries = cidr
@@ -688,6 +824,7 @@ fn execute(db: &Db, act: Action, language: &str) -> Result<Value> {
         Cancel => policy::finish(db, "cancel", None),
         History => db.history(),
         Revert {
+            digest,
             id,
             commit,
             accept_dshield,
@@ -712,7 +849,13 @@ fn execute(db: &Db, act: Action, language: &str) -> Result<Value> {
                 s.policy.ssh_port = port;
             }
             if !commit {
-                return policy::preview(Some(&old), &s.policy);
+                return preview_change(db, Some(&old), &s, true);
+            }
+            if let Some(d) = digest {
+                ensure!(
+                    s.digest(old.generation)? == d,
+                    "策略或名单快照已变化，请重新预览"
+                );
             }
             policy::stage(db, s, old.generation, false, true)
         }
@@ -733,7 +876,16 @@ fn execute(db: &Db, act: Action, language: &str) -> Result<Value> {
                 None,
                 false,
             )?;
-            let mut doc = diagnose(db, ip.to_canonical(), db.head()?.policy.ssh_port, false)?;
+            let mut doc = diagnose(
+                db,
+                ip.to_canonical(),
+                ingress::Entry {
+                    port: db.head()?.policy.ssh_port,
+                    forward: false,
+                    udp: false,
+                },
+                false,
+            )?;
             doc["removed"] = json!(if auto { "auto" } else { "manual" });
             Ok(doc)
         }
@@ -748,14 +900,74 @@ fn execute(db: &Db, act: Action, language: &str) -> Result<Value> {
                 Some(duration(&ttl.context("--for or --revoke")?)?)
             };
             guard::manual(db, "trust", ip.to_canonical(), secs, false)?;
-            let mut doc = diagnose(db, ip.to_canonical(), db.head()?.policy.ssh_port, false)?;
+            let mut doc = diagnose(
+                db,
+                ip.to_canonical(),
+                ingress::Entry {
+                    port: db.head()?.policy.ssh_port,
+                    forward: false,
+                    udp: false,
+                },
+                false,
+            )?;
             doc["ssh_exception"] = json!(ip);
             doc["seconds"] = json!(secs);
             Ok(doc)
         }
         Bans => Ok(json!(db.bans()?)),
         Events => db.events(),
-        Check { ip, port, dnat } => diagnose(db, ip.to_canonical(), port, dnat),
+        Check {
+            ip,
+            port,
+            dnat,
+            udp,
+            compare,
+        } => {
+            ensure!(port > 0, "端口必须大于 0");
+            diagnose(
+                db,
+                ip.to_canonical(),
+                ingress::Entry {
+                    forward: dnat,
+                    udp,
+                    port,
+                },
+                compare,
+            )
+        }
+        Service {
+            entry,
+            skip,
+            observe,
+            remove,
+            commit,
+            digest,
+        } => {
+            let old = db.state()?;
+            let mut p = old.policy.clone();
+            let Some(key) = entry else {
+                return Ok(
+                    json!({"services":p.services,"sources":p.sources(),"ports":p.ports,"mode":p.mode,"observe":p.observe,"generation":old.generation}),
+                );
+            };
+            if remove {
+                let i = p
+                    .services
+                    .iter()
+                    .position(|r| r.entry == key)
+                    .context("没有该独立入口")?;
+                p.services.remove(i);
+            } else {
+                let r = ingress::rule_mut(&mut p, key);
+                if let Some(names) = skip {
+                    r.skip = if names == ["none"] { vec![] } else { names };
+                }
+                if let Some(flag) = observe {
+                    r.observe = flag == "on";
+                }
+            }
+            edit_policy(db, old, p, commit, false, digest)
+        }
         Status => summary(db),
         Health { repair } => policy::health(db, repair, false),
         Score => host::score(db),
@@ -795,25 +1007,28 @@ fn execute(db: &Db, act: Action, language: &str) -> Result<Value> {
                 }
                 fs::DirBuilder::new()
                     .recursive(true)
-                    .create("/run/vps-security-v3")?;
+                    .create("/run/vps-security-v4")?;
                 atomic(
-                    "/run/vps-security-v3/status.json",
+                    "/run/vps-security-v4/status.json",
                     &serde_json::to_vec(&s)?,
                     0o644,
                 )?;
                 fs::set_permissions(
-                    "/run/vps-security-v3/status.json",
+                    "/run/vps-security-v4/status.json",
                     fs::Permissions::from_mode(0o644),
                 )?;
             }
             Ok(v)
         }
-        Template | Worker { .. } => unreachable!(),
+        Template | Worker { .. } | VerifyBuild { .. } => unreachable!(),
     }
 }
 fn entry() -> Result<()> {
     let cli = Cli::parse();
     let act = cli.action.unwrap_or(Action::Menu);
+    if let Action::VerifyBuild { tag, commit } = act {
+        return update::verify_build(&tag, &commit);
+    }
     if let Action::Worker { source } = act {
         return feeds::worker(&source);
     }
@@ -824,7 +1039,7 @@ fn entry() -> Result<()> {
     if unsafe { libc::geteuid() } != 0 {
         if matches!(act, Action::Status) {
             let mut summary: Value = serde_json::from_slice(
-                &fs::read("/run/vps-security-v3/status.json").context("no status snapshot yet")?,
+                &fs::read("/run/vps-security-v4/status.json").context("no status snapshot yet")?,
             )?;
             let stale = summary["boot_id"] != policy::boot()?
                 || !summary["sampled_at"]
@@ -853,11 +1068,6 @@ fn entry() -> Result<()> {
         );
         libc::umask(0o077);
     }
-    ensure!(
-        !Path::new("/var/lib/vps-guard/state.db").exists()
-            && !Path::new("/etc/sysctl.d/94-vps-security.conf").exists(),
-        "conflicting existing installation; no automatic migration"
-    );
     fs::create_dir_all(ROOT)?;
     let info = fs::symlink_metadata(ROOT)?;
     ensure!(

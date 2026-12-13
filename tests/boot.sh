@@ -3,14 +3,16 @@
 set -euo pipefail
 [[ $EUID != 0 ]] || { echo "Run as an ordinary user"; exit 1; }
 bin=$(realpath "$1")
+runtime_script=$(realpath "$(dirname "$0")/runtime.sh")
 installer=$(realpath "$(dirname "$0")/../scripts/install.sh")
 distro=$2
+arch=$(uname -m)
+case "$arch" in
+ x86_64) machine=(-machine q35); suffix=amd64 ;;
+ aarch64) machine=(-machine virt -bios /usr/share/qemu-efi-aarch64/QEMU_EFI.fd); suffix=arm64; [[ "$distro" == ubuntu ]] ;;
+ *) exit 2;;
+esac
 local_image=${3:-}
-predecessor=${4:-}
-if [[ -n $predecessor ]]; then
-  predecessor=$(realpath "$predecessor")
-  echo "36ef30d7d9a223578ebee418faa578a6b5f06f32c11764a2197564777f896f0f  $predecessor" | sha256sum -c -
-fi
 lab=$(mktemp -d)
 cd "$lab"
 cleanup(){
@@ -25,7 +27,7 @@ trap cleanup EXIT
 umask 077
 if [[ -z $local_image ]];then
 case "$distro" in
-  ubuntu) url=https://cloud-images.ubuntu.com/noble/current; image=noble-server-cloudimg-amd64.img; algo=sha256; sums=SHA256SUMS;;
+  ubuntu) url=https://cloud-images.ubuntu.com/noble/current; image=noble-server-cloudimg-$suffix.img; algo=sha256; sums=SHA256SUMS;;
   debian) url=https://cloud.debian.org/images/cloud/trixie/latest; image=debian-13-genericcloud-amd64.qcow2;algo=sha512;sums=SHA512SUMS;;
   opensuse) url=https://download.opensuse.org/distribution/leap/16.0/appliances; image=Leap-16.0-Minimal-VM.x86_64-Cloud.qcow2;algo=sha256;sums=$image.sha256;;
   *) exit 2;;
@@ -56,7 +58,7 @@ disable_root: true
 package_update: false
 package_upgrade: false
 EOF
-echo 'instance-id: vps-security-300' > meta-data
+echo 'instance-id: vps-security-400' > meta-data
 cloud-localds seed.img user-data meta-data
 qemu-img create -q -f qcow2 -F qcow2 -b "$lab/base.img" root.img 7G
 python3 - <<'PY' >port
@@ -66,10 +68,12 @@ s.bind(('127.0.0.1',0))
 print(s.getsockname()[1])
 PY
 
-guest(){ ssh -F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$lab/hosts" -o ConnectTimeout=4 -o LogLevel=ERROR -i "$lab/key" -p "$(cat "$lab/port")" lab@127.0.0.1 "$@"; }
+guest(){ ssh -F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$lab/hosts" -o ConnectTimeout=4 -o ServerAliveInterval=4 -o ServerAliveCountMax=2 -o LogLevel=ERROR -i "$lab/key" -p "$(cat "$lab/port")" lab@127.0.0.1 "$@"; }
 accel=(-accel tcg -cpu max)
 if [[ -r /dev/kvm && -w /dev/kvm ]];then accel=(-accel kvm -cpu host);fi
-qemu-system-x86_64 "${accel[@]}" -machine q35 -smp 2 -m 1024 -display none -monitor none \
+cpus=2 ram=1024
+if [[ ${VPS_SMALL:-0} == 1 ]]; then cpus=1 ram=512; fi
+"qemu-system-$arch" "${accel[@]}" "${machine[@]}" -smp "$cpus" -m "$ram" -display none -monitor none \
   -serial file:console.log -nic "user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:$(cat port)-:22" \
   -drive file=root.img,format=qcow2,if=virtio -drive file=seed.img,format=raw,if=virtio,readonly=on &
 vm=$!
@@ -87,14 +91,16 @@ wait_boot(){
 wait_boot ""
 previous=$id
 guest 'cat >vps && chmod 700 vps' < "$bin"
-if [[ -n $predecessor ]]; then guest 'cat >previous && chmod 700 previous' < "$predecessor"; fi
+
 # Bind the installer fixture to this build. The guest must validate its local copy.
 hash=$(sha256sum < "$bin")
 # GitHub artifact downloads do not preserve the executable bit. Probe the
 # executable copy in the guest, exactly where it will be installed.
 version=$(guest './vps --version')
-[[ $version =~ ^vps-security[[:space:]]3[.][0-9]+[.][0-9]+$ ]]
-sed -e "s/^tag=.*/tag=v${version#* }/" -e "s/^sha_x86_64=.*/sha_x86_64=${hash%% *}/" "$installer" | guest 'cat >installer'
+[[ $version =~ ^vps-security[[:space:]]4[.][0-9]+[.][0-9]+$ ]]
+# Local binaries have no release signature. Exercise the fail-closed path
+# first, then stub only that call in the disposable offline test installer.
+sed -e "s/^commit=.*/commit=1111111111111111111111111111111111111111/" -e "s/^tag=.*/tag=v${version#* }/" -e "s/^sha_$arch=.*/sha_$arch=${hash%% *}/" "$installer" | guest 'cat >installer'
 guest 'bash -se' <<'GUEST'
 set -euo pipefail
 source /etc/os-release
@@ -103,6 +109,18 @@ sudo cloud-init status --wait || [[ $? == 2 ]]
 v(){ sudo --preserve-env=SSH_CONNECTION /usr/local/sbin/vps-security --json "$@"; }
 bash installer --check --binary ./vps
 test ! -e /usr/local/sbin/vps-security
+if bash installer --binary ./vps --offline >invalid-proof 2>&1; then exit 1; fi
+grep -q Sigstore invalid-proof
+test ! -e /usr/local/sbin/vps-security
+sed -i 's/^  *verify_build ".*/  :/' installer
+# Conflicts must stop before any unrelated unit is touched.
+test ! -e /etc/systemd/system/vps-security-boot.service
+echo isolated-foreign-marker | sudo tee /etc/systemd/system/vps-security-boot.service >/dev/null
+if bash installer --binary ./vps --offline >conflict 2>&1;then exit 1;fi
+grep -Eq 'unmanaged|已存在' conflict
+grep -Fxq isolated-foreign-marker /etc/systemd/system/vps-security-boot.service
+sudo rm -- /etc/systemd/system/vps-security-boot.service
+test ! -e /usr/local/sbin/vps-security
 bash installer --binary ./vps --offline >pending
 sed -nE 's/.* confirm ([0-9a-f]{12}) .*/\1/p' pending >code
 [[ -s code ]]
@@ -110,7 +128,7 @@ if v confirm "$(cat code)";then exit 1;fi
 bash installer >repeat
 grep -q " confirm $(cat code) " repeat
 GUEST
-guest 'bash -se' <<'GUEST'
+guest "bash -se -- $ram" <<'GUEST'
 set -euo pipefail
 v(){ sudo --preserve-env=SSH_CONNECTION /usr/local/sbin/vps-security --json "$@"; }
 if v confirm invalid;then exit 1;fi
@@ -125,7 +143,34 @@ v status |grep '"mode":"host"' |grep '"generation":1'
 v list allow add 192.0.2.29,192.0.2.30 | grep '"pending":false'
 v list block add 198.51.100.22 198.51.100.23 | grep '"pending":true'
 v cancel
-v check 198.51.100.23 | grep '"new_tcp":"no-match"'
+v check 198.51.100.23 | grep '"decision":"no-match"'
+if [[ $1 == 512 ]];then
+  # A real disk, 99,998 candidate addresses plus the two confirmed allow entries.
+  v export > current.toml
+  python3 - <<'PY'
+from pathlib import Path
+current=Path("current.toml").read_text()
+assert "block = []" in current
+block=",\n".join(f'"2001:db8:ee::{i//32768:x}:{(2*i)%65536:x}/128"' for i in range(99998))
+Path("large.toml").write_text(current.replace("block = []", "block = [\n"+block+"\n]")+
+    '\n[[services]]\nentry = "host/udp/443"\nobserve = true\n')
+PY
+  digest=$(v plan large.toml | python3 -c 'import json,sys; print(json.load(sys.stdin)["policy_digest"])')
+  v apply large.toml --commit --digest "$digest" |grep '"pending":true'
+  echo "PASS 100k entries staged on one CPU / 512 MiB guest"
+else
+  v service host/udp/443 --observe on --commit |grep '"pending":true'
+fi
+v check 192.0.2.51 --udp |grep '"observe":true'
+sudo systemctl restart vps-security-recovery.service --no-block
+for _ in {1..48}; do
+  if v status |grep -q '"pending_until":null'; then break; fi
+  sleep 3
+done
+v status |grep rolled_back |grep '"pending_until":null'
+v service |grep '"services":\[\]'
+v health |grep '"ok":true'
+echo "PASS real SSH timeout after recovery worker restart"
 v ban 192.0.2.88 --for 30m
 v list block add 192.0.2.22 --safe |grep '"pending":true'
 GUEST
@@ -141,26 +186,37 @@ v health
 v bans | grep '192.0.2.88'
 sudo systemctl start vps-security-monitor
 /usr/local/sbin/vps-security --json status | grep '"expired":false'
-if [[ -x ./previous ]]; then
-  # Exercise a real predecessor, then inject drift and verify automatic recovery.
-  sudo ./previous install
-  v --version | grep '3.0.0'
-  sudo nft add element inet vps_guard3 blockip4 '{ 198.51.100.40 }'
-  if bash installer --binary ./vps; then exit 1; fi
-  v --version | grep '3.0.0'
-  sudo nft delete element inet vps_guard3 blockip4 '{ 198.51.100.40 }'
-  bash installer --binary ./vps
-  test "$(v --version)" = "$(./vps --version)"
-  v health
-  v rollback
-  v --version | grep '3.0.0'
-  bash installer --binary ./vps
-  v health
-  echo 'PASS official predecessor upgrade, automatic recovery on drift and explicit rollback'
+GUEST
+if [[ -n ${VPS_RUNTIME:-} ]]; then
+  case "$VPS_RUNTIME" in docker|podman) ;; *) exit 2;; esac
+  guest "bash -se -- $VPS_RUNTIME" <"$runtime_script"
+  change_and_confirm(){
+    local doc code
+    doc=$(guest "sudo --preserve-env=SSH_CONNECTION /usr/local/sbin/vps-security --json $*")
+    code=$(sed -nE 's/.*"confirmation_code":"([0-9a-f]{12})".*/\1/p' <<<"$doc")
+    [[ $code =~ ^[0-9a-f]{12}$ ]]
+    guest "sudo --preserve-env=SSH_CONNECTION /usr/local/sbin/vps-security confirm $code"
+  }
+  change_and_confirm scope "$VPS_RUNTIME" --ports 18080 --commit
+  guest 'bash probe pass'
+  change_and_confirm list block add 192.0.2.2 --entry dnat/tcp/18080
+  guest 'bash probe drop'
+  change_and_confirm service dnat/tcp/18080 --remove --commit
+  guest 'bash probe pass'
+  echo "PASS $VPS_RUNTIME real DNAT 18080 to 8080"
 fi
+guest 'bash -se' <<'GUEST'
+set -euo pipefail
+v(){ sudo --preserve-env=SSH_CONNECTION /usr/local/sbin/vps-security --json "$@"; }
 v uninstall --confirm --purge
 test ! -e /usr/local/sbin/vps-security
 test ! -e /etc/systemd/system/vps-security-boot.service
-if sudo nft list tables | grep -q vps_guard3;then exit 1;fi
+if sudo nft list tables | grep -q vps_guard4;then exit 1;fi
+leftover=$(sudo find /var/lib/vps-security-v4 -mindepth 1 -print -quit)
+if [[ -n $leftover ]];then echo "unexpected file after purge: $leftover";exit 1;fi
+if sudo systemctl --failed --no-legend |grep -q vps-security;then
+  sudo journalctl -b -u vps-security-recovery --no-pager |tail -20
+  exit 1
+fi
 echo 'PASS fresh SSH, recovery at boot, TTL, monitor and purge'
 GUEST

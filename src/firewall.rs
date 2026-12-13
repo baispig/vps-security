@@ -3,16 +3,7 @@ use std::{
     io::Write,
     process::{Command, Stdio},
 };
-pub const TABLE: &str = "vps_guard3";
-fn read(args: &[&str]) -> Result<Value> {
-    let out = Command::new("nft").args(["-j", "-n"]).args(args).output()?;
-    ensure!(
-        out.status.success(),
-        "cannot inspect nftables: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    Ok(serde_json::from_slice(&out.stdout)?)
-}
+pub const TABLE: &str = "vps_guard4";
 fn submit(data: &str, check: bool) -> Result<()> {
     let mut cmd = Command::new("nft");
     if check {
@@ -42,19 +33,13 @@ pub fn exists() -> Result<bool> {
     Ok(netlink::table()?.is_some())
 }
 fn own() -> Result<()> {
-    let v = read(&["list", "chain", "inet", TABLE, "managed_by_vps_security"])?;
-    ensure!(
-        v["nftables"].as_array().is_some_and(|a| a
-            .iter()
-            .any(|x| x["chain"]["name"] == "managed_by_vps_security")),
-        "table ownership conflict"
-    );
+    ensure!(netlink::managed()?, "table ownership conflict");
     Ok(())
 }
 pub fn remove() -> Result<()> {
     if exists()? {
         own()?;
-        commit("delete table inet vps_guard3\n")?
+        commit("delete table inet vps_guard4\n")?
     }
     Ok(())
 }
@@ -65,7 +50,7 @@ pub fn structure(s: &db::Head) -> Result<&'static str> {
     if !exists()? {
         return Ok("missing");
     }
-    if own().is_err() {
+    if !netlink::managed()? {
         return Ok("conflict");
     }
     if s.kernel != fingerprint()? {
@@ -82,8 +67,8 @@ pub fn counters() -> Result<(i64, i64)> {
 }
 fn static_sets(s: &State) -> String {
     let mut rules = String::new();
-    for name in ["block", "blockip", "allow", "allowip"] {
-        let nets = members(s, name);
+    for (name, entries) in groups(s) {
+        let nets = members(&name, entries);
         for ver in [4, 6] {
             let set = format!("{name}{ver}");
             let items: Vec<_> = nets
@@ -148,9 +133,9 @@ pub fn render(s: &State, bans: &[Ban], replace: bool) -> Result<String> {
     s.valid()?;
     let mut t = String::new();
     if replace {
-        t += "delete table inet vps_guard3\n";
+        t += "delete table inet vps_guard4\n";
     }
-    t += "create table inet vps_guard3\ntable inet vps_guard3 {\nchain managed_by_vps_security { }\ncounter dropped { }\ncounter observed { }\n";
+    t += "create table inet vps_guard4\ntable inet vps_guard4 {\nchain managed_by_vps_security { }\ncounter dropped { }\ncounter observed { }\n";
     for v in [4, 6] {
         for name in ["blockip", "allowip"] {
             t += &format!("set {name}{v} {{ type ipv{v}_addr; }}\n");
@@ -167,37 +152,88 @@ pub fn render(s: &State, bans: &[Ban], replace: bool) -> Result<String> {
         }
     }
     t += "set auto6net { type ipv6_addr; flags interval,timeout; }\n";
-    let hit = if p.observe {
-        "counter name observed return"
-    } else {
-        "counter name dropped drop"
-    };
-    t += "chain sources {\nct state established,related return\nip saddr @allow4 return\nip6 saddr @allow6 return\nip saddr @allowip4 return\nip6 saddr @allowip6 return\n";
-    for set in ["block", "blockip", "manual"] {
-        t += &format!("ip saddr @{set}4 {hit}\nip6 saddr @{set}6 {hit}\n");
+    for (name, _) in groups(s).into_iter().skip(4) {
+        for v in [4, 6] {
+            t += &format!("set {name}{v} {{ type ipv{v}_addr; flags interval; }}\n");
+        }
     }
-    t += "}\nchain input_guard {\ntype filter hook input priority -5; policy accept;\niifname \"lo\" return\nct state established,related return\nct direction reply return\nip6 hoplimit 255 icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert } return\n";
-    let port = p.ssh_port;
+    for (_, path) in ingress::profiles(p) {
+        use ingress::Test;
+        let id = &path.id;
+        let (total, verdict) = if path.observe {
+            ("observed", "return")
+        } else {
+            ("dropped", "drop")
+        };
+        let hit = format!("counter name count_{id} counter name {total} {verdict}");
+        t += &format!("counter count_{id} {{ }}\nchain {id} {{\n");
+        let port = p.ssh_port;
+        for test in path.tests {
+            let pair = |name: &str, action: &str| {
+                format!("ip saddr @{name}4 {action}\nip6 saddr @{name}6 {action}\n")
+            };
+            match test {
+                Test::Allow => {
+                    t += &pair("allow", "return");
+                    t += &pair("allowip", "return");
+                }
+                Test::LocalAllow(i) => t += &pair(&format!("permit{i}_"), "return"),
+                Test::Block => {
+                    t += &pair("block", &hit);
+                    t += &pair("blockip", &hit);
+                }
+                Test::Manual => t += &pair("manual", &hit),
+                Test::LocalBlock(i) => t += &pair(&format!("deny{i}_"), &hit),
+                Test::Feed(i) => t += &pair(&format!("feed{i}_"), &hit),
+                Test::Guard => {
+                    t += &format!("tcp dport {port} ip saddr != @trust4 ip saddr @auto4 {hit}\n");
+                    for name in ["auto6", "auto6net"] {
+                        t += &format!(
+                            "tcp dport {port} ip6 saddr != @trust6 ip6 saddr @{name} {hit}\n"
+                        );
+                    }
+                }
+                Test::Rate => {
+                    for (v, proto) in [(4, "ip"), (6, "ip6")] {
+                        t += &format!(
+                            "meta nfproto ipv{v} ct state new tcp dport {port} tcp flags & (syn | ack) == syn update @rate{v} {{ {proto} saddr limit rate over 12/minute burst 10 packets }} {hit}\n"
+                        )
+                    }
+                }
+            }
+        }
+        t += "}\n";
+    }
+    t += "chain input_guard {\ntype filter hook input priority -5; policy accept;\niifname \"lo\" return\nct state established,related return\nct direction reply return\nip6 hoplimit 255 icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert } return\n";
     if let Some(ip) = p.admin {
         let proto = if ip.is_ipv4() { "ip" } else { "ip6" };
-        t += &format!("{proto} saddr {ip} tcp dport {port} return\n")
+        t += &format!("{proto} saddr {ip} tcp dport {} return\n", p.ssh_port);
     }
-    t += "ip saddr @allow4 return\nip6 saddr @allow6 return\nip saddr @allowip4 return\nip6 saddr @allowip6 return\njump sources\n";
-    if p.guard {
-        t += &format!("tcp dport {port} ip saddr != @trust4 ip saddr @auto4 {hit}\n");
-        for name in ["auto6", "auto6net"] {
-            t += &format!("tcp dport {port} ip6 saddr != @trust6 ip6 saddr @{name} {hit}\n");
-        }
+    // goto prevents fall-through to the default policy, including for an
+    // observed hit or an explicit exemption.
+    for (i, r) in p
+        .services
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| !r.entry.forward)
+    {
+        t += &format!("{} dport {} goto svc{i}\n", r.entry.proto(), r.entry.port)
     }
-    if p.rate {
-        for (v, proto) in [(4, "ip"), (6, "ip6")] {
+    t += "goto sources\n}\n";
+    if !p.ports.is_empty() {
+        t += "chain forward_guard {\ntype filter hook forward priority -5; policy accept;\nct state established,related return\n";
+        for (i, r) in p
+            .services
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.entry.forward)
+        {
             t += &format!(
-                "ct state new tcp dport {port} tcp flags & (syn | ack) == syn update @rate{v} {{ {proto} saddr limit rate over 12/minute burst 10 packets }} {hit}\n"
+                "ct direction original ct status dnat meta l4proto {} ct original proto-dst {} goto svc{i}\n",
+                r.entry.proto(),
+                r.entry.port
             );
         }
-    }
-    t += "}\n";
-    if !p.ports.is_empty() {
         let ports = p
             .ports
             .iter()
@@ -205,7 +241,7 @@ pub fn render(s: &State, bans: &[Ban], replace: bool) -> Result<String> {
             .collect::<Vec<_>>()
             .join(", ");
         t += &format!(
-            "chain forward_guard {{\ntype filter hook forward priority -5; policy accept;\nct direction original ct status dnat meta l4proto tcp ct original proto-dst {{ {ports} }} jump sources\n}}\n"
+            "ct direction original ct status dnat meta l4proto tcp ct original proto-dst {{ {ports} }} goto forward_sources\n}}\n"
         );
     }
     t += "}\n";
@@ -254,6 +290,7 @@ fn valid_scope() -> Result<()> {
     let x = render(&s, &[], false)?;
     assert!(x.contains("ct original proto-dst { 443 }"));
     assert!(x.contains("counter name observed return"));
+    assert!(x.contains("goto forward_sources"));
     assert!(!x.contains("counter name dropped drop"));
     Ok(())
 }
@@ -356,28 +393,39 @@ fn intervals(set: &str, v4: bool, mut emit: impl FnMut(u128, u128, Option<u64>))
     }
     Ok(())
 }
-fn members(s: &State, name: &str) -> Vec<IpNet> {
+// A source is materialized once, even when referenced by many services.
+// Set identifiers depend on canonical ordering only, never on user strings.
+fn groups(s: &State) -> Vec<(String, &Vec<IpNet>)> {
+    let mut groups: Vec<(String, &Vec<IpNet>)> = vec![
+        ("block".into(), &s.policy.block),
+        ("blockip".into(), &s.policy.block),
+        ("allow".into(), &s.policy.allow),
+        ("allowip".into(), &s.policy.allow),
+    ];
+    for (i, f) in s.feeds.values().enumerate() {
+        groups.push((format!("feed{i}_"), &f.nets))
+    }
+    for (i, r) in s.policy.services.iter().enumerate() {
+        groups.push((format!("permit{i}_"), &r.allow));
+        groups.push((format!("deny{i}_"), &r.block));
+    }
+    groups
+}
+fn members(name: &str, entries: &Vec<IpNet>) -> Vec<IpNet> {
+    if name.ends_with('_') {
+        return IpNet::aggregate(entries);
+    }
     let exact = name.ends_with("ip");
-    let entries = if name.starts_with("allow") {
-        &s.policy.allow
-    } else {
-        &s.policy.block
-    };
-    let mut out = entries
+    let out = entries
         .iter()
         .filter(|n| exact == (n.network() == n.broadcast()))
         .copied()
         .collect::<Vec<_>>();
-    if name == "block" {
-        for f in s.feeds.values() {
-            out.extend(&f.nets)
-        }
-    }
     if exact { out } else { IpNet::aggregate(&out) }
 }
 fn static_matches(s: &State) -> Result<bool> {
-    for name in ["block", "allow", "blockip", "allowip"] {
-        let nets = members(s, name);
+    for (name, entries) in groups(s) {
+        let nets = members(&name, entries);
         for v in [4, 6] {
             if name.ends_with("ip") {
                 let mut expected = nets
@@ -432,6 +480,11 @@ fn static_matches(s: &State) -> Result<bool> {
         }
     }
     Ok(true)
+}
+// Called under the policy writer lock. Recheck an inconsistent read against
+// one fixed DB snapshot before diagnosing drift or replaying a timed set.
+pub fn stable_timed(bans: &[Ban]) -> Result<bool> {
+    consistent_members(|| timed_matches(bans))
 }
 pub fn timed_matches(bans: &[Ban]) -> Result<bool> {
     let mut expect = std::collections::BTreeMap::new();
@@ -503,25 +556,19 @@ pub fn point(old: &State, new: &State) -> Option<(&'static str, IpAddr, bool)> {
 }
 pub fn patch(old: &State, next: &mut State) -> Result<()> {
     let mut ops = String::new();
-    for name in ["block", "blockip", "allow", "allowip"] {
-        if (name.starts_with("allow") && old.policy.allow == next.policy.allow)
-            || (name.starts_with("block")
-                && old.policy.block == next.policy.block
-                && old.feeds.len() == next.feeds.len()
-                && old
-                    .feeds
-                    .iter()
-                    .all(|(k, f)| next.feeds.get(k).is_some_and(|n| n.nets == f.nets)))
-        {
+    let prior = groups(old);
+    let updated = groups(next);
+    ensure!(prior.len() == updated.len(), "group layout changed");
+    for ((name, x), (target, y)) in prior.into_iter().zip(updated) {
+        ensure!(name == target, "set layout changed");
+        let name = name.as_str();
+        if x == y {
             continue;
         }
-        let sub = |state: &State| {
-            let mut v = members(state, name);
-            v.sort_unstable();
-            v
-        };
-        let a = sub(old);
-        let b = sub(next);
+        let mut a = members(name, x);
+        let mut b = members(name, y);
+        a.sort_unstable();
+        b.sort_unstable();
         for v4 in [true, false] {
             let set = format!("{name}{}", if v4 { 4 } else { 6 });
             let dif = |a: &[IpNet], b: &[IpNet]| {

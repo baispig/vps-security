@@ -24,19 +24,32 @@ def stats(data):
 
 
 with open("plan.toml", "w", encoding="ascii") as f:
-    print("schema=3\nbase_generation=0\nprofile='light'\nasns=[]\ndrop_feed=false\nblock=[", file=f)
+    print("schema=4\nbase_generation=0\nprofile='light'\nasns=[]\ndrop_feed=false\nblock=[", file=f)
+    mixed=os.environ.get("VPS_MIXED")=="1"
     for i in range(100000):
+        if mixed and i>=25000:
+            n=i%25000
+            if i<50000: item=f"10.{n//128}.{2*(n%128)}.0/24"
+            elif i<75000: item=f"172.16.{n//128}.{2*(n%128)}/32"
+            else: item=f"2001:db8:ee:{n:x}::/64"
+            print(f'"{item}",',file=f)
+            continue
         print(f'"2001:db8:ff::{i//32768:x}:{(2*i)%65536:x}/128",', file=f)
     print("]", file=f)
+    if mixed:
+        for port in range(8080,8088):
+            print(f"[[services]]\nentry='host/tcp/{port}'\nobserve={'true' if port%2 else 'false'}", file=f)
 digest = json.loads(subprocess.check_output([app, "--json", "plan", "plan.toml"]))["policy_digest"]
 results = {"apply_ms": round(invoke("apply", "plan.toml", "--commit", "--digest", digest), 2)}
+results["fixture"]="dual-stack-cidr-8-services" if mixed else "ipv6-hosts"
 if os.environ.get("VPS_RESIDENT") == "1":
     # Model the open, idle SQLite handle held by the systemd journal listener.
     import sqlite3
-    resident = sqlite3.connect("/var/lib/vps-security-v3/state.db")
+    resident = sqlite3.connect("/var/lib/vps-security-v4/state.db")
     resident.execute("SELECT count(*) FROM kv").fetchone()
     results["resident"] = True
 results["status"] = stats([invoke("status") for _ in range(50)])
+results["preview"] = stats([invoke("list","block","del", "2001:db8:ff::2/128", "--preview") for _ in range(4)])
 results["monitor"] = stats([invoke("monitor") for _ in range(3)])
 subprocess.run(["/usr/bin/time", "-f", "%M", "-o", "rss", app, "--json", "monitor"],
                stdout=subprocess.DEVNULL, check=True)

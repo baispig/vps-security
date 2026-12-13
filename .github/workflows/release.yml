@@ -1,7 +1,7 @@
 name: Signed Linux release
 on:
   push:
-    tags: ['v3.*.*']
+    tags: ['v4.*.*']
 permissions:
   contents: read
 jobs:
@@ -29,12 +29,27 @@ jobs:
         run: |
           set -euo pipefail
           version=$(cargo metadata --no-deps --format-version=1 --locked | jq -r '.packages[0].version')
-          test "$GITHUB_REF_NAME" = "v$version"
+          [[ $GITHUB_REF_NAME =~ ^v4\.[0-9]+\.[0-9]+(-rc\.[1-9][0-9]*)?$ ]]
+          test "${GITHUB_REF_NAME%-rc.*}" = "v$version"
           test -s dist/vps-security-aarch64-linux-musl
           chmod +x dist/vps-security-x86_64-linux-musl
           test "$(dist/vps-security-x86_64-linux-musl --version)" = "vps-security $version"
-          test -s "docs/releases/$GITHUB_REF_NAME.md"
-          bash scripts/prepare-installer.sh "$GITHUB_REF_NAME" "$GITHUB_SHA" dist
+          test -s "docs/releases/v$version.md"
+      - name: Attest both tested binaries
+        id: binaries
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-path: 'dist/vps-security-*'
+      - name: Embed and verify offline provenance
+        env:
+          PROOF: ${{ steps.binaries.outputs.bundle-path }}
+        run: |
+          set -euo pipefail
+          bash scripts/prepare-installer.sh "$GITHUB_REF_NAME" "$GITHUB_SHA" dist "$PROOF"
+          sed -n 's/^proof=//p' dist/install.sh | dist/vps-security-x86_64-linux-musl verify-build "$GITHUB_REF_NAME" "$GITHUB_SHA"
+          # The genuine bundle must not verify under a different source commit.
+          if sed -n 's/^proof=//p' dist/install.sh | dist/vps-security-x86_64-linux-musl verify-build "$GITHUB_REF_NAME" 0000000000000000000000000000000000000000; then exit 1; fi
+          if printf 'e30=' | dist/vps-security-x86_64-linux-musl verify-build "$GITHUB_REF_NAME" "$GITHUB_SHA"; then exit 1; fi
           bash -n dist/install.sh
           bash dist/install.sh --check --binary dist/vps-security-x86_64-linux-musl
       - uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56
@@ -54,5 +69,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          gh release create "$GITHUB_REF_NAME" --verify-tag --title "VPS Security $GITHUB_REF_NAME" --latest --notes-file "docs/releases/$GITHUB_REF_NAME.md" dist/*
+          flags=(--latest)
+          if [[ $GITHUB_REF_NAME == *-rc.* ]]; then flags=(--prerelease --latest=false);fi
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "VPS Security $GITHUB_REF_NAME" "${flags[@]}" --notes-file "docs/releases/${GITHUB_REF_NAME%-rc.*}.md" dist/*
           test "$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$GITHUB_REF_NAME" --jq .immutable)" = true
+          gh release download "$GITHUB_REF_NAME" --dir verified
+          cmp dist/SHA256SUMS verified/SHA256SUMS
+          (cd verified && sha256sum --check --strict SHA256SUMS)
+          gh attestation verify verified/install.sh --repo "$GITHUB_REPOSITORY" --source-ref "$GITHUB_REF" --source-digest "$GITHUB_SHA"
+          curl -qfsSL --retry 5 --retry-all-errors "https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/install.sh" -o public.sh
+          cmp dist/install.sh public.sh
+          bash public.sh --check --binary verified/vps-security-x86_64-linux-musl

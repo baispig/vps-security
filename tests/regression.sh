@@ -18,51 +18,63 @@ cd /run
 if [[ ${VPS_BENCH:-0} == 1 ]];then exec python3 "$suite/bench.py";fi
 v(){ "$APP" --json "$@"; }
 reject(){ if "$@"; then echo "Unexpected success: $*"; exit 1;fi; }
-root=/var/lib/vps-security-v3
+root=/var/lib/vps-security-v4
+mkdir -m700 "$root"
+touch "$root/foreign"
+reject v status
+test ! -e "$root/state.db"
+rm "$root/foreign"
+python3 -c "import sqlite3; sqlite3.connect('$root/state.db').execute('PRAGMA user_version=4')"
+chmod 600 "$root/state.db"
+sum=$(sha256sum "$root/state.db")
+reject v status
+test "$sum" = "$(sha256sum "$root/state.db")"
+rm "$root/state.db"
 # test manual and scheduled refresh independently
 reject v refresh |grep unconfigured
 v refresh --scheduled
 mkdir -m700 "$root/snapshot-1.json"
 reject v init --offline
 v status | grep '"configured":false'
-if nft list tables |grep vps_guard3;then exit 1;fi
+if nft list tables |grep vps_guard4;then exit 1;fi
 rmdir "$root/snapshot-1.json"
 cat >only-drop.toml <<'POLICY'
-schema=3
+schema=4
 base_generation=0
 profile="light"
 asns=[]
 drop_feed=true
 POLICY
-sum=$(v plan only-drop.toml |python3 -c 'import json,sys; print(json.load(sys.stdin)["policy_digest"])')
-reject v apply only-drop.toml --commit --digest "$sum"
-reject v apply only-drop.toml --commit --digest "$sum"
+reject v plan only-drop.toml
+reject v plan only-drop.toml
 v status |grep '"source":"DROP4"' |grep '"configured":false'
 v refresh --scheduled
 # Let the first retry become due with valid synthetic cached input. The
 # scheduler may only prepare data, never arm a remote policy on its own.
 python3 - <<'PY'
 import hashlib,json,sqlite3,time
-with sqlite3.connect('/var/lib/vps-security-v3/state.db') as db:
+with sqlite3.connect('/var/lib/vps-security-v4/state.db') as db:
     def write(k,v):
         raw=json.dumps(v,separators=(',',':'))
         db.execute("INSERT OR REPLACE INTO kv VALUES(?,?,?)",(k,raw,hashlib.sha256(raw.encode()).hexdigest()))
-    r=json.loads(db.execute("SELECT val FROM kv WHERE key='feed-retry'").fetchone()[0])
-    assert r['initial'] and r['due'] > time.time()
-    r['due']=0
-    write('feed-retry',r)
+    r=json.loads(db.execute("SELECT val FROM kv WHERE key='feed-retries'").fetchone()[0])
+    assert set(r)=={'DROP4','DROP6'}
+    for failure in r.values():
+        assert failure['initial'] and failure['due'] > time.time()
+        failure['due']=0
+    write('feed-retries',r)
     t=int(time.time())
-    for label,net in [('DROP4','1.1.1.0/24'),('DROP6','2606:4700::/48')]:
+    for label,net in [('AS31898','11.12.13.0/24'),('DROP4','1.1.1.0/24'),('DROP6','2606:4700::/48')]:
         write('feed-'+label,dict(fetched=t,published=t,nets=[net],credit="test fixture"))
 PY
 v refresh --scheduled
 v status |grep '"prefetched":true' |grep '"configured":false' |grep '"retry":null'
-if nft list tables |grep vps_guard3;then exit 1;fi
+if nft list tables |grep vps_guard4;then exit 1;fi
 v init --offline
 v health
 v status |grep '"verification":"verified"'
 python3 "$suite/menu.py"
-v check 198.51.100.9 |grep '"new_tcp":"no-match"'
+v check 198.51.100.9 |grep '"decision":"no-match"'
 v scope docker --ports 8080,8443 --commit
 v check 198.51.100.9 --dnat --port 443 |grep outside-scope
 v list block add 198.51.100.9,198.51.100.10 198.51.100.11 --preview > batch
@@ -72,13 +84,24 @@ v list block add 198.51.100.9,198.51.100.10 198.51.100.11 --digest "$sum"
 v check 198.51.100.9 --dnat --port 8080 |grep '"policy_action":"block"'
 reject v list block del 198.51.100.9 198.51.100.12
 v check 198.51.100.9 |grep '"policy_action":"block"'
-v observe on
+v observe on --commit
 v check 198.51.100.10 |grep '"policy_action":"observe"'
-v observe off
+v observe off --commit
 v list block del 198.51.100.9,198.51.100.10,198.51.100.11
 v scope host --commit
 v profile light --commit
-v online | grep AS31898
+v online >online-preview
+grep AS31898 online-preview
+sum=$(python3 -c 'import json; print(json.load(open("online-preview"))["policy_digest"])')
+python3 - <<'PY'
+import sqlite3,json,hashlib
+with sqlite3.connect('/var/lib/vps-security-v4/state.db') as db:
+    obj=json.loads(db.execute("SELECT val FROM kv WHERE key='feed-AS31898'").fetchone()[0])
+    obj['nets']=['11.12.14.0/24']
+    raw=json.dumps(obj,separators=(',',':'))
+    db.execute("UPDATE kv SET val=?,sha=? WHERE key='feed-AS31898'",(raw,hashlib.sha256(raw.encode()).hexdigest()))
+PY
+reject v online --commit --digest "$sum"
 v status |grep '"feed_count":0'
 v export > stale.toml
 digest=$(v plan stale.toml|python3 -c 'import json,sys; print(json.load(sys.stdin)["policy_digest"])')
@@ -105,15 +128,16 @@ cmp before after
 v trust 192.0.2.5 --for 15m
 python3 - <<'PY'
 import sqlite3,time
-with sqlite3.connect("/var/lib/vps-security-v3/state.db") as db:
+with sqlite3.connect("/var/lib/vps-security-v4/state.db") as db:
     db.execute("UPDATE bans SET until=? WHERE kind='trust'",(int(time.time())+100,))
 PY
+reject v health
 reject v health
 v health --repair | grep '"ok":true'
 v health
 python3 - <<'PY'
 import sqlite3
-with sqlite3.connect("/var/lib/vps-security-v3/state.db") as db:
+with sqlite3.connect("/var/lib/vps-security-v4/state.db") as db:
     db.execute("DELETE FROM kv WHERE key='head'")
 PY
 reject v health
@@ -122,8 +146,17 @@ reject v ban 192.0.2.11 --for 2h
 v ban 192.0.2.9 --for 2h
 v unban 192.0.2.9 | grep -F '"matching_block":["192.0.2.0/24"]' | grep '"policy_action":"block"'
 v health
-nft flush set inet vps_guard3 block4
+nft flush set inet vps_guard4 block4
 reject v health --repair
 v status |grep '"verification":"fault"'
 v check 192.0.2.9 |grep '"verified":false'
 echo "PASS recovery slots, stale revisions, policy checks, drift, TTL, index recovery and history"
+# A marker with the right name in a foreign table cannot authorize mutations.
+nft delete chain inet vps_guard4 managed_by_vps_security
+nft add table inet foreign_table
+nft add chain inet foreign_table managed_by_vps_security
+v status | grep '"firewall":"conflict"'
+reject v health --repair
+reject v ban 192.0.2.89 --for 1h
+if nft list set inet vps_guard4 manual4 | grep -Fq 192.0.2.89; then exit 1; fi
+echo 'PASS ownership marker scoped to the correct table'

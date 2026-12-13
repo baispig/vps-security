@@ -101,7 +101,12 @@ fn penalty(times: i64) -> i64 {
     [3600, 21600, 86400, 604800, 2592000][times.clamp(0, 4) as usize]
 }
 pub(crate) fn decide(db: &Db, p: &Policy, ip: IpAddr, at: i64) -> Result<Option<Ban>> {
-    if !p.guard || now() - at > 600 {
+    if !p.guard
+        || now() - at > 600
+        || p.services
+            .iter()
+            .any(|r| r.entry.ssh(p) && (r.observe || r.allow.iter().any(|n| n.contains(&ip))))
+    {
         return Ok(None);
     }
     let network = p.scope(ip);

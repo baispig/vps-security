@@ -13,6 +13,36 @@ pub struct Pending {
     pub digest: String,
     pub confirmation: String,
 }
+// Persist the small deadline record in the very same transaction as the
+// candidate. Idle ticks never take the writer lock or parse the address lists.
+#[derive(Serialize, Deserialize)]
+struct Timer {
+    boot: String,
+    deadline: i64,
+    tick: u64,
+}
+impl Timer {
+    fn for_change(p: &Pending) -> Self {
+        Self {
+            boot: p.boot.clone(),
+            deadline: p.deadline,
+            tick: p.tick,
+        }
+    }
+    fn expired(&self) -> Result<bool> {
+        let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+        ensure!(hz > 0, "clock ticks unavailable");
+        Ok(self.boot != boot()?
+            || now() >= self.deadline
+            || ticks()?.saturating_sub(self.tick) >= 120 * hz as u64)
+    }
+}
+fn record(db: &Db, p: &Pending) -> Result<()> {
+    db.tx(|| {
+        db.set("pending", p)?;
+        db.set("pending-clock", &Timer::for_change(p))
+    })
+}
 fn ticks() -> Result<u64> {
     let up = fs::read_to_string("/proc/uptime")?;
     let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
@@ -63,9 +93,6 @@ fn update_only(a: &Policy, b: &Policy) -> bool {
     let mut x = a.clone();
     x.allow.clone_from(&b.allow);
     x.block.clone_from(&b.block);
-    x.asns.clone_from(&b.asns);
-    x.drop_feed = b.drop_feed;
-    x.dshield = b.dshield;
     x.heal = b.heal;
     x.language.clone_from(&b.language);
     x == *b
@@ -94,35 +121,74 @@ fn needs_probe(old: Option<&State>, p: &Policy) -> bool {
             .iter()
             .all(|n| single(n) || p.block.binary_search(n).is_ok()))
 }
-pub fn preview(old: Option<&State>, new: &Policy) -> Result<Value> {
+// Both lists are normalized before preview. Advance the second cursor only
+// forwards instead of performing a binary search for every matching host.
+fn difference(from: &[IpNet], to: &[IpNet]) -> Vec<IpNet> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    for entry in from {
+        while i < to.len() && to[i] < *entry {
+            i += 1;
+        }
+        if to.get(i) != Some(entry) {
+            out.push(*entry);
+        }
+    }
+    out
+}
+
+pub fn preview(old: Option<&State>, candidate: &State) -> Result<Value> {
+    let new = &candidate.policy;
     new.validate()?;
-    let a = serde_json::to_value(old.map(|s| &s.policy))?;
-    let b = serde_json::to_value(new)?;
     let mut changed = serde_json::Map::new();
-    for (k, v) in b.as_object().context("policy")? {
-        if &a[k] != v {
-            if let Some(prev) = old
-                && matches!(k.as_str(), "allow" | "block")
-            {
-                let (x, y) = if k == "allow" {
-                    (&prev.policy.allow, &new.allow)
-                } else {
-                    (&prev.policy.block, &new.block)
-                };
-                let diff = |from: &[IpNet], to: &[IpNet]| {
-                    from.iter()
-                        .filter(|n| to.binary_search(n).is_err())
-                        .copied()
-                        .collect::<Vec<_>>()
-                };
-                changed.insert(k.clone(), json!({"added":diff(y,x),"removed":diff(x,y)}));
-                continue;
+    let (a, b) = if let Some(prev) = old {
+        for (key, before, after) in [
+            ("allow", &prev.policy.allow, &new.allow),
+            ("block", &prev.policy.block, &new.block),
+        ] {
+            if before != after {
+                changed.insert(
+                    key.into(),
+                    json!({"added":difference(after,before),"removed":difference(before,after)}),
+                );
             }
+        }
+        (
+            serde_json::to_value(prev.policy.without_lists())?,
+            serde_json::to_value(new.without_lists())?,
+        )
+    } else {
+        (Value::Null, serde_json::to_value(new)?)
+    };
+    for (k, v) in b.as_object().context("policy")? {
+        if k == "services" {
+            let previous = old.map(|s| s.policy.services.as_slice()).unwrap_or(&[]);
+            let entries = previous
+                .iter()
+                .chain(&new.services)
+                .map(|r| r.entry)
+                .collect::<std::collections::BTreeSet<_>>();
+            for key in entries {
+                let before = previous.iter().find(|r| r.entry == key);
+                let after = new.services.iter().find(|r| r.entry == key);
+                if before != after {
+                    let covered = key.covered(new);
+                    let enabled = new
+                        .sources()
+                        .into_iter()
+                        .filter(|k| covered && !after.is_some_and(|r| r.skip.contains(k)))
+                        .collect::<Vec<_>>();
+                    changed.insert(key.to_string(),json!({"before":before,"after":after,"sources":enabled,"covered":covered,"observe":new.observe||after.is_some_and(|r|r.observe)}));
+                }
+            }
+            continue;
+        }
+        if &a[k] != v {
             changed.insert(k.clone(), json!({"before":a[k],"after":v}));
         }
     }
     Ok(
-        json!({"base_generation":old.map_or(0,|s|s.generation),"policy_digest":new.digest(old.map_or(0,|s|s.generation))?,"changes":changed,"sources":new.sources(),"remote_confirmation":(peer().is_some()||session().is_some()) && needs_probe(old,new),"apply":false}),
+        json!({"base_generation":old.map_or(0,|s|s.generation),"policy_digest":candidate.digest(old.map_or(0,|s|s.generation))?,"changes":changed,"sources":new.sources(),"remote_confirmation":(peer().is_some()||session().is_some()) && (needs_probe(old,new)||old.is_none_or(|s|s.feeds!=candidate.feeds)||!candidate.stale.is_empty()),"apply":false}),
     )
 }
 pub fn stage(db: &Db, mut next: State, base: u64, background: bool, safe: bool) -> Result<Value> {
@@ -184,9 +250,18 @@ pub fn stage(db: &Db, mut next: State, base: u64, background: bool, safe: bool) 
     if let Some((ip, port)) = peer()
         && !next.policy.observe
     {
-        let v = explain(&next, &db.bans()?, ip, port, false);
+        let v = ingress::explain(
+            &next,
+            &db.bans()?,
+            ip,
+            ingress::Entry {
+                port,
+                forward: false,
+                udp: false,
+            },
+        );
         ensure!(
-            !matches!(v["new_tcp"].as_str(), Some("block" | "ssh-ban")),
+            v["policy_action"] != "block",
             "policy blocks this SSH client"
         )
     }
@@ -205,7 +280,7 @@ pub fn stage(db: &Db, mut next: State, base: u64, background: bool, safe: bool) 
     }
     next.generation = base + 1;
     let mut pending = Pending {
-        digest: next.policy.digest(base)?,
+        digest: next.digest(base)?,
         confirmation: fs::read_to_string("/proc/sys/kernel/random/uuid")?
             .chars()
             .filter(char::is_ascii_hexdigit)
@@ -223,7 +298,7 @@ pub fn stage(db: &Db, mut next: State, base: u64, background: bool, safe: bool) 
         deadline: now() + 120,
     };
     atomic(&format!("{ROOT}/recover"), b"pending", 0o600)?;
-    db.set("pending", &pending)?;
+    record(db, &pending)?;
     let applied = (|| -> Result<()> {
         if let Some((name, ip, add)) = point {
             netlink::static_point(name, ip, add)?;
@@ -239,7 +314,7 @@ pub fn stage(db: &Db, mut next: State, base: u64, background: bool, safe: bool) 
         pending.tick = ticks()?;
         pending.deadline = now() + 120;
         if wait {
-            db.set("pending", &pending)?;
+            record(db, &pending)?;
         } else {
             commit(db, &pending, point.is_some())?;
         }
@@ -268,7 +343,7 @@ fn commit(db: &Db, p: &Pending, acknowledged: bool) -> Result<()> {
     );
     if !acknowledged {
         ensure!(
-            p.next.policy.digest(p.next.generation - 1)? == p.digest,
+            p.next.digest(p.next.generation - 1)? == p.digest,
             "policy digest mismatch"
         );
     }
@@ -310,6 +385,7 @@ fn undo(db: &Db, p: &Pending) -> Result<()> {
     db.set("counters", &(0i64, 0i64))?;
     db.tx(|| {
         db.del("sysctl-intent")?;
+        db.del("pending-clock")?;
         db.del("pending")?;
         db.set("receipt", &(p.next.generation, "rolled_back", now()))
     })?;
@@ -317,12 +393,15 @@ fn undo(db: &Db, p: &Pending) -> Result<()> {
     Ok(())
 }
 pub fn finish(db: &Db, action: &str, code: Option<&str>) -> Result<Value> {
+    if action == "tick"
+        && let Ok(Some(timer)) = db.get::<Timer>("pending-clock")
+        && !timer.expired()?
+    {
+        return Ok(Value::Null);
+    }
     let _write = db::lock()?;
     if let Some(p) = db.get::<Pending>("pending")? {
-        let expired = p.boot != boot()?
-            || now() >= p.deadline
-            || ticks()?.saturating_sub(p.tick)
-                >= 120 * unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as u64;
+        let expired = Timer::for_change(&p).expired()?;
         if expired || action == "cancel" || action == "boot" {
             undo(db, &p)?;
             ensure!(action != "confirm", "expired, rolled back");
@@ -423,6 +502,10 @@ fn inspect(db: &Db, repair: bool, automatic: bool) -> Result<Value> {
     let dynamic = db.get::<u64>("dynamic")?;
     let mut status = firewall::status(&s)?;
     let mut issues = vec![];
+    let failures = feeds::retries(db)?;
+    if !failures.is_empty() {
+        issues.push("来源更新有异常，请查看下次重试时间".to_owned())
+    }
     let index = db.index_matches(&s).unwrap_or(false);
     let mirror = db
         .mirror_data()
@@ -472,20 +555,20 @@ fn inspect(db: &Db, repair: bool, automatic: bool) -> Result<Value> {
         || !firewall::timed_matches(&db.bans()?)?
         || db.get::<u64>("dynamic")? != dynamic
     {
-        // Retry just the timed sets if a point update raced the snapshot.
+        // A dynamic update can race the unlocked scan. Hold the writer
+        // lock only for this bounded recheck of the much smaller timed sets.
         let _l = db::lock()?;
         ready(db)?;
         ensure!(db.generation()? == g, "concurrent switch");
+        let bans = db.bans()?;
+        let matches = firewall::stable_timed(&bans)?;
         if repair {
-            if !firewall::timed_matches(&db.bans()?)? {
-                firewall::reconcile(&db.bans()?)?;
+            if !matches {
+                firewall::reconcile(&bans)?;
+                ensure!(firewall::stable_timed(&bans)?, "expiry verification failed");
             }
-            ensure!(
-                firewall::timed_matches(&db.bans()?)?,
-                "expiry verification failed"
-            );
             db.del("dirty")?;
-        } else if db.has("dirty")? || !firewall::timed_matches(&db.bans()?)? {
+        } else if db.has("dirty")? || !matches {
             issues.push("timed set drift or recovery pending".to_owned());
         }
     }
@@ -530,7 +613,7 @@ fn inspect(db: &Db, repair: bool, automatic: bool) -> Result<Value> {
         }
     }
     Ok(
-        json!({"firewall":status,"issues":issues,"sources":sources,"generation":s.generation,"ok":issues.is_empty()}),
+        json!({"firewall":status,"issues":issues,"source_errors":failures,"sources":sources,"generation":s.generation,"ok":issues.is_empty()}),
     )
 }
 #[test]
@@ -558,4 +641,38 @@ fn remote_probe_preserves_access() {
     assert!(!needs_probe(Some(&old), &Policy::default()));
     old.policy.observe = true;
     assert!(needs_probe(Some(&old), &Policy::default()));
+}
+
+#[test]
+fn preview_keeps_full_digest_and_only_emits_differences() -> Result<()> {
+    let mut s = State::default();
+    s.policy.allow.push(net("192.0.2.1")?);
+    s.policy.block = vec![net("192.0.2.88")?, net("2001:db8:1::/48")?];
+    s.policy.normalize();
+    let mut p = s.policy.clone();
+    let state = |p: &Policy| State {
+        policy: p.clone(),
+        ..State::default()
+    };
+    assert_eq!(preview(Some(&s), &state(&p))?["changes"], json!({}));
+    assert_eq!(
+        preview(None, &state(&p))?["changes"]["block"]["after"],
+        json!(p.block)
+    );
+    p.language = "en".into();
+    p.allow.clear();
+    p.block.remove(0);
+    p.block.extend([net("192.0.2.7")?, net("2001:db8:2::/48")?]);
+    p.normalize();
+    let got = preview(Some(&s), &state(&p))?;
+    assert_eq!(got["policy_digest"], state(&p).digest(s.generation)?);
+    assert_eq!(
+        got["changes"],
+        json!({
+            "allow":{"added":[],"removed":["192.0.2.1/32"]},
+            "block":{"added":["192.0.2.7/32","2001:db8:2::/48"],"removed":["192.0.2.88/32"]},
+            "language":{"before":"zh","after":"en"}
+        })
+    );
+    Ok(())
 }

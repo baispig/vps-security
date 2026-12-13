@@ -33,9 +33,9 @@ v export >/tmp/check.toml
 v plan /tmp/check.toml
 digest=$(v plan /tmp/check.toml |sed -n 's/.*"policy_digest":"\([a-f0-9]*\)".*/\1/p')
 v apply /tmp/check.toml --commit --digest "$digest"
-v observe on
+v observe on --commit
 v health | grep observe
-v observe off
+v observe off --commit
 v unban 198.51.100.2
 v unban 2001:db8::1
 v trust 2001:db8::8 --revoke
@@ -44,9 +44,9 @@ v health
 v history | grep revision
 if v ban 127.0.0.1 --for 1h; then exit 1; fi
 if v list allow add 0.0.0.0/0; then exit 1; fi
-nft delete table inet vps_guard3
+nft delete table inet vps_guard4
 v health --repair | grep '"ok":true'
-nft flush chain inet vps_guard3 sources
+nft flush chain inet vps_guard4 sources
 if v health --repair; then exit 1; fi
 nft list table inet other_application
 echo "PASS $PRETTY_NAME"

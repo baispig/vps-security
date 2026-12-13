@@ -1,56 +1,48 @@
-# 故障排查
+# 故障排查与恢复
 
-[返回首页](../README.md) · [操作指南](operations.md) · [检查服务和日志](reference.md)
+[首页](../README.md) · [状态与日志](reference.md) · [安装](install.md)
 
-## SSH 无法确认
+## SSH 连不上或无法确认
 
-先保留原窗口。查找确认码和剩余时间可以重跑安装命令，倒计时不会延长。SSH 连接复用会导致程序将新窗口视为原连接。在本地使用以下命令新建独立连接，将用户名和主机地址换成实际值。
+保留原窗口。先运行 `sudo vps-security status` 查看待确认时间。若希望撤销，运行 `sudo vps-security cancel`。无法操作时，等 120 秒让恢复任务撤销，必要时使用云控制台。首次撤销后防护未启用。
+
+要保留变更，请建立全新 SSH 连接，替换下方用户名和主机。原连接、连接复用的新标签页或变更前已存在的会话不能确认。
 
 ```bash
 ssh -o ControlMaster=no -o ControlPath=none user@host
 ```
 
-仍无法连接时，在原窗口运行 `sudo vps-security cancel`，或等待 120 秒超时回滚。首次初始化已回滚时，重跑安装命令即可继续。
+在新连接粘贴安装器给出的确认命令，随后运行 `sudo vps-security health`。重复运行相同安装器可重新显示待确认信息，不会延长期限。若提示恢复服务不可用，检查 `vps-security-recovery.path` 和 `vps-security-recovery.service` 的日志。
 
-## 名单下载失败
+## 显示已安装，防护未启用
 
-1. 运行 `sudo vps-security status`，确认是否已初始化。已安装程序和已启用防护是两个状态。
-2. 如果尚未初始化，检查 DNS、系统时间和 HTTPS 出站后，重新运行安装命令。v3.1 会定时预取首次失败的来源，但不会在后台自动启用首次拦截。
-3. 如果已经初始化，运行 `sudo vps-security health` 查看具体来源。有效缓存可以暂时沿用。DROP 同一地址族至少间隔一小时，不要反复请求。v3.1 会显示重试等待时间。
-4. 如果采用离线初始化，直接刷新不会新增来源。按[离线安装](install.md#离线安装)中的步骤恢复。
+1. 确认系统时间、DNS、HTTPS 出站和 CA。查看 `sudo vps-security --json status` 的 `source_errors`、`retry`、`prefetched` 字段。
+2. 首装缺少必要来源时可以后台预取。即使预取成功，也需要重跑原安装命令并确认。若主动使用了离线模式，从菜单 26 预览启用默认来源。
+3. 运行中部分来源失败时用 `sudo vps-security health` 查看来源和缓存年龄。DROP 同一地址族至少间隔一小时。全部失败时保留已加载的规则。覆盖变化需要[单独检查候选](policy.md)。
 
-提示覆盖范围变化较大时，先核对[来源变化](policy.md#名单与-ssh-防护)再批准。
-
-## 解封后仍被拦截
-
-查询 IP 和实际端口。下方命令以 HTTPS 为例，容器转发入口请加 `--dnat`。
+## 解封后仍然被拦截
 
 ```bash
-sudo vps-security check 192.0.2.8 --port 443
+sudo vps-security check 192.0.2.9 --compare
+sudo vps-security check 192.0.2.9 --dnat --port 443 --compare
+sudo vps-security check 192.0.2.9 --udp --port 443 --compare
 ```
 
-| 仍然命中的规则 | 如何处理 |
-| --- | --- |
-| 手动临时封禁 | 菜单 **15**，或 `sudo vps-security unban 192.0.2.8` |
-| SSH 自动封禁 | `sudo vps-security unban 192.0.2.8 --auto`。解除前核对是否会影响整个 IPv6 前缀 |
-| 永久黑名单或在线来源 | 菜单 **17** 核对具体地址和网段。只需要放行一个地址时先评估单 IP 例外，避免移除整段 |
-| 本工具没有命中 | 确认入口、转发端口、云安全组、其他防火墙和反向代理 |
+检查是否选对主机或转发、协议和外部端口。解除手动封禁不会删除永久黑名单或 SSH 自动封禁。跳过 AS31898 后若还命中 DROP，DROP 仍然生效。`verified=false` 时先做深检。若为未覆盖或未命中，继续检查其他防火墙、云安全组、服务监听和代理路径。
 
-`trust` 只豁免 SSH 自动封禁。`check` 判断本工具对新 TCP 连接的处理，不能代替真实网络连通性测试。
+## 安装冲突、校验失败或版本不符
 
-## 规则异常
+- 源码中的 `scripts/install.sh` 是发布模板，不能直接安装。校验失败时重新取得同一发布的文件，勿禁用验签。
+- 同一路径的程序、服务、内核参数文件、状态库或规则表不是本程序可核验的资源时，先识别归属。请勿清空整个 nftables 或直接删除陌生文件。全新部署请选择独立干净的主机环境。
+- 已确认策略需要撤回时，先看 `sudo vps-security history`，再预览 `sudo vps-security revert 编号`。程序更新问题使用 `rollback`，两种恢复各有作用范围。
 
-先运行 `sudo vps-security health`。如果报告动态集合、索引或整张受管表缺失，可用 `sudo vps-security health --repair` 复核并修复。若静态规则已被改写，先[查服务日志](reference.md)，核对其他防火墙管理工具。
-
-## 恢复或卸载
-
-- 更改还没确认，执行 `sudo vps-security cancel`。
-- 恢复已确认的策略，使用菜单 **9** 查历史，再用 **22** 选择相应编号。
-- 恢复上一版程序，执行 `sudo vps-security rollback`。仅适用于本机已有校验通过的上一版文件。
-- 卸载前处理全部待确认变更。以下命令撤销受管防护和加固，移除服务、程序和通知令牌，保留策略历史。
+## 状态未知或规则漂移
 
 ```bash
-sudo vps-security uninstall --confirm
+sudo vps-security health
+sudo systemctl status vps-security-recovery.path vps-security-monitor.timer
+sudo journalctl -b -u vps-security-boot -u vps-security-recovery -u vps-security-monitor
+sudo nft list table inet vps_guard4
 ```
 
-如需同时永久删除数据库，在首次卸载时额外加 `--purge`。此操作无法撤销。
+查看是否有其他防火墙服务重载、文件冲突、内核权限不足或磁盘写入失败。普通用户看到的过期快照不能代表当前状态。确认资源归属后可用 `sudo vps-security health --repair` 修复缺失表、派生索引或动态集合。受管静态内容被外部改写时，先从控制台查明并处理冲突。

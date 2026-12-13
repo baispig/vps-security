@@ -10,6 +10,7 @@ pub struct Policy {
     pub profile: String,
     pub mode: String,
     pub ports: Vec<u16>,
+    pub services: Vec<ingress::Rule>,
     pub ssh_port: u16,
     pub admin: Option<IpAddr>,
     pub allow: Vec<IpNet>,
@@ -31,6 +32,7 @@ impl Default for Policy {
             profile: "light".into(),
             mode: "host".into(),
             ports: vec![],
+            services: vec![],
             ssh_port: 22,
             admin: None,
             allow: vec![],
@@ -155,13 +157,39 @@ impl Policy {
             self.asns.len() <= 32 && !self.asns.iter().any(|a| *a == 0 || *a == u32::MAX),
             "invalid ASN list"
         );
-        ensure!(
-            !self.observe || !self.harden,
-            "disable hardening in observation mode"
-        );
+        ingress::validate(self)?;
         Ok(())
     }
+    // Keep the scalar metadata for the SSH index and change previews without
+    // allocating copies of the large address lists.
+    pub fn without_lists(&self) -> Self {
+        Self {
+            language: self.language.clone(),
+            profile: self.profile.clone(),
+            mode: self.mode.clone(),
+            ports: self.ports.clone(),
+            services: self.services.clone(),
+            ssh_port: self.ssh_port,
+            admin: self.admin,
+            allow: vec![],
+            block: vec![],
+            asns: self.asns.clone(),
+            drop_feed: self.drop_feed,
+            dshield: self.dshield,
+            observe: self.observe,
+            heal: self.heal,
+            rate: self.rate,
+            guard: self.guard,
+            harden: self.harden,
+            ipv6_prefix: self.ipv6_prefix,
+        }
+    }
     pub fn normalize(&mut self) {
+        self.services.sort_unstable_by_key(|r| r.entry);
+        for r in &mut self.services {
+            r.normalize()
+        }
+
         self.allow.sort_unstable();
         self.allow.dedup();
         self.block.sort_unstable();
@@ -171,11 +199,8 @@ impl Policy {
         self.asns.sort_unstable();
         self.asns.dedup();
     }
-    pub fn digest(&self, generation: u64) -> Result<String> {
-        Ok(hash(&serde_json::to_vec(&(generation, self))?))
-    }
-    pub fn switches(&self) -> [bool; 5] {
-        [self.rate, self.guard, self.harden, self.heal, self.observe]
+    pub fn switches(&self) -> [bool; 3] {
+        [self.rate, self.guard, self.heal]
     }
     pub fn preset(&mut self, level: &str) -> Result<()> {
         ensure!(
@@ -185,9 +210,7 @@ impl Policy {
         self.profile = level.into();
         self.rate = level != "light";
         self.guard = level == "strict";
-        self.harden = self.guard;
         self.heal = level != "light";
-        self.observe = false;
         Ok(())
     }
     pub fn trusted(&self, ip: IpAddr) -> bool {
@@ -227,6 +250,15 @@ pub struct State {
     pub kernel: String,
 }
 impl State {
+    pub fn digest(&self, base: u64) -> Result<String> {
+        Ok(hash(&serde_json::to_vec(&(
+            base,
+            &self.policy,
+            &self.feeds,
+            &self.stale,
+        ))?))
+    }
+
     pub fn valid(&self) -> Result<()> {
         self.policy.validate()?;
         ensure!(
@@ -254,54 +286,6 @@ impl Ban {
             if self.network.addr().is_ipv4() { 4 } else { 6 }
         ))
     }
-}
-pub fn explain(s: &State, bans: &[Ban], ip: IpAddr, port: u16, forward: bool) -> Value {
-    let p = &s.policy;
-    let sources: Vec<_> = s
-        .feeds
-        .iter()
-        .filter(|(_, f)| f.nets.iter().any(|n| n.contains(&ip)))
-        .map(|(k, _)| k)
-        .collect();
-    let hit = |kind: &str| {
-        bans.iter()
-            .any(|b| b.kind == kind && b.network.contains(&ip) && b.until > now())
-    };
-    let ssh = !forward && port == p.ssh_port;
-    let reason = if forward && !p.ports.contains(&port) {
-        "outside-scope"
-    } else if p.allow.iter().any(|n| n.contains(&ip)) || (ssh && p.admin == Some(ip)) {
-        "exempt"
-    } else if p.block.iter().any(|n| n.contains(&ip)) || !sources.is_empty() || hit("manual") {
-        "block"
-    } else if ssh && p.guard && !hit("trust") && hit("auto") {
-        "ssh-ban"
-    } else if ssh && p.rate {
-        "rate-limited"
-    } else {
-        "no-match"
-    };
-    let matching = |nets: &[IpNet]| {
-        nets.iter()
-            .filter(|n| n.contains(&ip))
-            .copied()
-            .collect::<Vec<_>>()
-    };
-    let active = bans
-        .iter()
-        .filter(|b| b.network.contains(&ip) && b.until > now())
-        .collect::<Vec<_>>();
-    let matched = matches!(reason, "block" | "ssh-ban");
-    let action = if matched && p.observe {
-        "observe"
-    } else if matched {
-        "block"
-    } else {
-        reason
-    };
-    json!({"new_tcp":reason,"policy_action":action,"source":ip,"matching_feeds":sources,"observe":p.observe,
-        "forward":forward,"port":port,"matching_block":matching(&p.block),"matching_allow":matching(&p.allow),
-        "management_exemption":ssh && p.admin==Some(ip),"active_entries":active})
 }
 #[cfg(test)]
 mod tests {
@@ -334,8 +318,44 @@ mod tests {
         let ip = "192.0.2.5".parse().unwrap();
         s.policy.admin = Some(ip);
         s.policy.block.push(net("192.0.2.0/24").unwrap());
-        assert_eq!(explain(&s, &[], ip, 22, false)["new_tcp"], "exempt");
-        assert_eq!(explain(&s, &[], ip, 443, false)["new_tcp"], "block");
-        assert_eq!(explain(&s, &[], ip, 443, true)["new_tcp"], "outside-scope");
+        assert_eq!(
+            ingress::explain(
+                &s,
+                &[],
+                ip,
+                ingress::Entry {
+                    forward: false,
+                    udp: false,
+                    port: 22
+                }
+            )["decision"],
+            "exempt"
+        );
+        assert_eq!(
+            ingress::explain(
+                &s,
+                &[],
+                ip,
+                ingress::Entry {
+                    forward: false,
+                    udp: false,
+                    port: 443
+                }
+            )["decision"],
+            "block"
+        );
+        assert_eq!(
+            ingress::explain(
+                &s,
+                &[],
+                ip,
+                ingress::Entry {
+                    forward: true,
+                    udp: false,
+                    port: 443
+                }
+            )["decision"],
+            "outside-scope"
+        );
     }
 }

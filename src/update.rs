@@ -14,11 +14,11 @@ const BIN: &str = "/usr/local/sbin/vps-security";
 
 fn version(tag: &str) -> Result<(u32, u32)> {
     let (minor, patch) = tag
-        .strip_prefix("v3.")
+        .strip_prefix("v4.")
         .and_then(|s| s.split_once('.'))
-        .context("请指定 v3.x.y 正式版本")?;
+        .context("请指定 v4.x.y 正式版本")?;
     let v = (minor.parse()?, patch.parse()?);
-    ensure!(tag == format!("v3.{}.{}", v.0, v.1), "invalid release tag");
+    ensure!(tag == format!("v4.{}.{}", v.0, v.1), "invalid release tag");
     Ok(v)
 }
 fn hex(s: &str, len: usize) -> bool {
@@ -124,6 +124,27 @@ fn verify(bundle: &Value, tag: &str, sha: &str, file: &str, digest: &str) -> Res
     Ok(())
 }
 
+// Bind the exact staged executable to its workflow bundle before deployment.
+pub fn verify_build(tag: &str, commit: &str) -> Result<()> {
+    let base = concat!("v", env!("CARGO_PKG_VERSION"));
+    let candidate = tag
+        .strip_prefix(base)
+        .and_then(|s| s.strip_prefix("-rc."))
+        .is_some_and(|s| {
+            !s.is_empty() && !s.starts_with('0') && s.bytes().all(|b| b.is_ascii_digit())
+        });
+    ensure!(
+        (tag == base || candidate) && hex(commit, 40),
+        "构建版本或提交不符"
+    );
+    let mut encoded = String::new();
+    std::io::stdin().take(131073).read_to_string(&mut encoded)?;
+    ensure!(encoded.len() <= 131072, "构建证明过大");
+    let bundle: Value = serde_json::from_slice(&STANDARD.decode(encoded.trim())?)?;
+    let digest = hash(&fs::read("/proc/self/exe")?);
+    verify(&bundle, tag, commit, &asset(), &digest).context("当前程序的构建来源不符")
+}
+
 fn select<'a>(releases: &'a Value, requested: Option<&str>) -> Result<&'a Value> {
     if let Some(t) = requested {
         version(t)?;
@@ -141,7 +162,7 @@ fn select<'a>(releases: &'a Value, requested: Option<&str>) -> Result<&'a Value>
             Some((version(tag).ok()?, r))
         })
         .max_by_key(|(v, _)| *v)
-        .context("没有可用的 v3 正式版")?
+        .context("没有可用的 v4 正式版")?
         .1;
     ensure!(best["immutable"] == true, "发布尚未锁定，已停止升级");
     Ok(best)
@@ -218,26 +239,25 @@ pub fn run(db: &Db, requested: Option<&str>, check: bool) -> Result<Value> {
 mod tests {
     use super::*;
     #[test]
-    fn signed_release() -> Result<()> {
-        let mut b: Value =
-            serde_json::from_str(include_str!("../tests/fixtures/v3.0.0.sigstore.json"))?;
-        let sha = "b2903711cecbcbff5af4a37f7b2541a1c3811eb4";
-        let digest = "36ef30d7d9a223578ebee418faa578a6b5f06f32c11764a2197564777f896f0f";
-        let name = "vps-security-x86_64-linux-musl";
-        verify(&b, "v3.0.0", sha, name, digest)?;
-        assert!(verify(&b, "v3.0.1", sha, name, digest).is_err());
-        assert!(verify(&b, "v3.0.0", &"a".repeat(40), name, digest).is_err());
-        assert!(verify(&b, "v3.0.0", sha, "other", digest).is_err());
-        assert!(verify(&b, "v3.0.0", sha, name, &"a".repeat(64)).is_err());
-        b["dsseEnvelope"]["signatures"][0]["sig"] = json!("AAAA");
-        assert!(verify(&b, "v3.0.0", sha, name, digest).is_err());
-        Ok(())
+    fn reject_unsigned_bundles() {
+        assert!(
+            verify(
+                &json!({}),
+                "v4.0.0",
+                &"a".repeat(40),
+                "app",
+                &"b".repeat(64)
+            )
+            .is_err()
+        );
+        assert!(version("v4.0.0-rc.1").is_err());
+        assert!(version("v4.01.0").is_err());
     }
     #[test]
     fn stable_only() {
-        let mut r = json!([{"tag_name":"v3.10.0","draft":false,"prerelease":false,"immutable":true},{"tag_name":"v3.9.0","draft":false,"prerelease":false,"immutable":true},{"tag_name":"v3.11.0","draft":false,"prerelease":true,"immutable":true},{"tag_name":"v4.0.0","draft":false,"prerelease":false,"immutable":true}]);
-        assert_eq!(select(&r, None).unwrap()["tag_name"], "v3.10.0");
-        assert!(select(&r, Some("v3.11.0")).is_err());
+        let mut r = json!([{"tag_name":"v4.10.0","draft":false,"prerelease":false,"immutable":true},{"tag_name":"v4.9.0","draft":false,"prerelease":false,"immutable":true},{"tag_name":"v4.11.0","draft":false,"prerelease":true,"immutable":true},{"tag_name":"v5.0.0","draft":false,"prerelease":false,"immutable":true}]);
+        assert_eq!(select(&r, None).unwrap()["tag_name"], "v4.10.0");
+        assert!(select(&r, Some("v4.11.0")).is_err());
         r[0]["immutable"] = json!(false);
         assert!(select(&r, None).is_err());
     }

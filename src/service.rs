@@ -2,7 +2,7 @@ use crate::*;
 const BIN: &str = "/usr/local/sbin/vps-security";
 const OLD: &str = "/usr/local/sbin/.vps-security.previous";
 const UNIT: &str = "/etc/systemd/system";
-const MARK: &str = "# VPS Security 3 managed unit\n";
+const MARK: &str = "# VPS Security 4 managed unit\n";
 const ENABLED: [&str; 5] = [
     "boot.service",
     "recovery.path",
@@ -22,7 +22,7 @@ fn units() -> Vec<(String, String)> {
         let kind = if name == "journal" {
             "simple\nRestart=always\nRestartSec=5s\nMemoryMax=96M"
         } else if name == "recovery" {
-            "oneshot\nTimeoutStartSec=infinity\nRestart=on-failure\nRestartSec=5s"
+            "oneshot\nTimeoutStartSec=infinity\nSuccessExitStatus=SIGTERM\nRestart=on-failure\nRestartSec=5s"
         } else {
             "oneshot\nTimeoutStartSec=20min"
         };
@@ -35,7 +35,7 @@ fn units() -> Vec<(String, String)> {
         let ordering = if boot {
             "DefaultDependencies=no\nWants=network-pre.target\nBefore=network-pre.target shutdown.target\nConflicts=shutdown.target\n"
         } else if name == "recovery" {
-            "StartLimitIntervalSec=0\nConditionPathExists=/var/lib/vps-security-v3/recover\n"
+            "StartLimitIntervalSec=0\nConditionPathExists=/var/lib/vps-security-v4/recover\n"
         } else {
             ""
         };
@@ -65,7 +65,7 @@ fn units() -> Vec<(String, String)> {
             "yes"
         };
         let runtime = if name == "monitor" {
-            "RuntimeDirectory=vps-security-v3\nRuntimeDirectoryMode=0755\nRuntimeDirectoryPreserve=yes\n"
+            "RuntimeDirectory=vps-security-v4\nRuntimeDirectoryMode=0755\nRuntimeDirectoryPreserve=yes\n"
         } else {
             ""
         };
@@ -169,6 +169,27 @@ pub fn install(db: &Db, rollback: bool, expected: Option<&str>) -> Result<Value>
     policy::ready(db)?;
     validate_units()?;
     let dest = Path::new(BIN);
+    if !dest.exists() {
+        ensure!(
+            !db.has("units")? && !db.has("active")? && !db.has("head")? && !db.has("binary")?,
+            "目标状态与安装清单冲突，未接管"
+        );
+        for (name, _) in units() {
+            let file = format!("{UNIT}/{}", unit(&name));
+            ensure!(
+                fs::symlink_metadata(&file)
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
+                "服务文件已存在 {file}，未覆盖"
+            );
+        }
+        for file in [SYSCTL, TOKEN, OLD] {
+            ensure!(
+                fs::symlink_metadata(file).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
+                "安装路径已占用 {file}"
+            );
+        }
+        ensure!(!firewall::exists()?, "同名防火墙表已存在，未接管");
+    }
     ensure!(!dest.is_symlink(), "unexpected symlink");
     let bytes = if rollback {
         fs::read(OLD)?
@@ -333,9 +354,17 @@ pub fn uninstall(db: &Db, purge: bool) -> Result<Value> {
     db.del("previous-units")?;
     db.del("maintenance")?;
     db.del("binary")?;
-    let _ = fs::remove_file("/run/vps-security-v3/status.json");
+    let _ = fs::remove_file("/run/vps-security-v4/status.json");
     if purge {
-        for name in ["state.db", "state.db-shm", "state.db-wal"] {
+        for name in [
+            "state.db",
+            "state.db-shm",
+            "state.db-wal",
+            "notifications.lock",
+            "feeds.lock",
+            "netlink.lock",
+            "writer.lock",
+        ] {
             let path = format!("{ROOT}/{name}");
             if Path::new(&path).exists() {
                 fs::remove_file(path)?;

@@ -36,7 +36,7 @@ try:
     rows = sum(max(1, (n+79)//80) for n in widths)
     assert rows <= 24, (rows, screen)
     print(plain)
-    for group in ["IP 查询与解封","防护设置","状态与报告","名单与通知","策略与历史","变更与维护"]:
+    for group in ['状态与诊断', '服务防护', '名单与来源', '主机审计', '事件与通知', '变更与维护']:
         assert group in plain
     os.write(master,"解封\n".encode())
     matches = wait_for("回车返回")
@@ -52,10 +52,25 @@ try:
     time.sleep(5.2)
     os.write(master, b"7\n")
     assert "\x1b[2J" not in wait_for("白名单")
-    os.write(master, b"2\n1\n198.51.100.9 198.51.100.10\n")
+    os.write(master, b"2\n1\n198.51.100.9 198.51.100.10\n\n")
     wait_for("[y/N]")
     os.write(master, b"n\n")
     wait_for("选择 >")
+    os.write(master,b"25\n2\nhost/udp/443\n\n1\n")
+    detail=wait_for("[y/N]")
+    assert "host/udp/443" in detail and "观察" in detail, detail
+    os.write(master,b"n\n")
+    wait_for("选择 >")
+    os.write(master,b"18\n192.0.2.77\nudp/443\n")
+    detail=wait_for("回车返回")
+    assert "UDP 443" in detail and "host/tcp/443" in detail, detail
+    os.write(master,b"\n")
+    wait_for("选择 >")
+    fcntl.ioctl(slave,termios.TIOCSWINSZ,struct.pack('HHHH',40,48,0,0))
+    os.write(master,b"\n")
+    narrow=wait_for("选择 >")
+    for n in range(1,31):
+        assert re.search(rf"(?<!\d){n} ",narrow), narrow
     os.write(master, b"0\n")
     assert p.wait(timeout=5) == 0
     print(f"PASS 80x24 menu, {rows} rows, 30 actions, no redraw during input, batch preview")

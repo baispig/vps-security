@@ -81,7 +81,7 @@ pub fn telegram(db: &Db, action: &str) -> Result<Value> {
                 "invalid credential format"
             );
             let _l = db::named_lock("notifications")?;
-            fs::create_dir_all("/etc/vps-security-v3")?;
+            fs::create_dir_all("/etc/vps-security-v4")?;
             db.0.execute("DELETE FROM queue", [])?;
             atomic(
                 TOKEN,
@@ -114,7 +114,7 @@ pub fn telegram(db: &Db, action: &str) -> Result<Value> {
     )
 }
 pub fn run(db: &Db) -> Result<Value> {
-    if db.get::<policy::Pending>("pending")?.is_some() {
+    if db.has("pending")? {
         return Ok(Value::Null);
     }
     let health = match policy::health(db, true, true) {

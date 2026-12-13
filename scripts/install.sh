@@ -1,17 +1,18 @@
 #!/usr/bin/env bash
-# Public bootstrap. The README pins the whole file to a Git commit.
-# Release builds replace these four fields with the tested artifacts' identities.
+# Build template. Only use the rendered, immutable release attachment.
+# Release builds replace these fields with the tested artifacts' identities.
 set -euo pipefail
 umask 077
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 repo=baispig/vps-security
-tag=v3.1.0
-commit=bfc7d74244734c4b91538bafcca1a41f86fba699
-sha_x86_64=210902975c47ffd1a386ff81688fa8e7ae70bc20557e8cbf16f23eb68b2b445b
-sha_aarch64=1e119d49e45090743f1f3bd508bbebfbc94c54723f19eec7ad0eb1e8b8028533
+tag=v4.0.0
+commit=UNSET
+proof=UNSET
+sha_x86_64=UNSET
+sha_aarch64=UNSET
 bin=/usr/local/sbin/vps-security
 tmp='' stage='' prefix='' mode=host port='' binary=''
-observe=0 offline=0 heal=0 verify=0 check=0 mode_set=0 upgrade=0
+observe=0 offline=0 heal=0 check=0 mode_set=0
 
 usage() {
   cat <<'HELP'
@@ -24,9 +25,8 @@ VPS Security 安装助手
   --offline                 初始化不取在线名单，单独使用时仍需下载程序
   --binary 文件路径         用本地正式二进制安装，同样强制校验 SHA-256
   --heal                    允许监控在满足条件时恢复丢失的表
-  --verify                  额外核验 GitHub 构建证明，需已登录的新版 gh
   --help                    显示此帮助
-重复运行保留已有策略。新版安装器可识别并升级官方 v3.0.0，不覆盖未知文件。请保留原 SSH 窗口和云控制台。
+重复运行保留已有策略。不覆盖任何其他程序。请保留原 SSH 窗口和云控制台。
 HELP
 }
 die() { printf '安装停止 · %s\n' "$*" >&2; exit 1; }
@@ -60,8 +60,8 @@ platform() {
     aarch64) expected=$sha_aarch64 ;;
     *) die "架构 $arch 暂不支持，请使用 AMD64 或 ARM64。" ;;
   esac
-  [[ $expected =~ ^[0-9a-f]{64}$ && $commit =~ ^[0-9a-f]{40}$ && $tag =~ ^v3\.[0-9]+\.[0-9]+$ ]] ||
-    die '安装器版本信息不完整。请重新获取。'
+  [[ $expected =~ ^[0-9a-f]{64}$ && $commit =~ ^[0-9a-f]{40}$ && $tag =~ ^v4\.[0-9]+\.[0-9]+(-rc\.[1-9][0-9]*)?$ ]] ||
+    die '这是未生成的安装模板。请使用正式发布的 install.sh。'
   file="vps-security-$arch-linux-musl"
   for tool in sha256sum systemctl mktemp; do
     command -v "$tool" >/dev/null || die "缺少 $tool，请安装后重试。"
@@ -74,34 +74,20 @@ platform() {
     die "$bin 路径异常，未覆盖。"
   fi
   if [[ -f $bin ]]; then
-    if ! digest "$bin"; then
-      local old
-      old=$(sha256sum -- "$bin")
-      case "$arch:${old%% *}" in
-        x86_64:36ef30d7d9a223578ebee418faa578a6b5f06f32c11764a2197564777f896f0f|aarch64:303e1634c624f633ddeadf6bfdbada1c4b769a130295399413b6b4cf0a2f4415)
-          [[ $tag != v3.0.0 ]] || die "版本或架构不匹配。"
-          upgrade=1
-          ;;
-        *) die "已有其他版本或不同内容的 $bin。请核对来源，已安装新版可运行 ${prefix}$bin update。" ;;
-      esac
-    fi
+    digest "$bin" || die "目标路径 $bin 已被其他程序或不同构建占用，未覆盖。"
     [[ -x $bin ]] || die "$bin 没有执行权限，请先检查文件权限。"
   elif [[ -z $binary ]]; then
     command -v curl >/dev/null || die '缺少 curl。请安装 curl 和 ca-certificates 后重试。'
   fi
 }
-provenance() {
-  command -v gh >/dev/null || die '已指定 --verify，需要安装 GitHub CLI 并运行 gh auth login。'
-  local locked
-  locked=$(gh api "repos/$repo/releases/tags/$tag" --jq '.immutable and (.draft|not) and (.prerelease|not)') ||
-    die '无法读取 GitHub 发布信息。请检查 gh auth status 和网络。'
-  [[ $locked == true ]] || die '该版本不是锁定的正式版。'
-  gh attestation verify "$1" --repo "$repo" --source-ref "refs/tags/$tag" \
-    --source-digest "$commit" --signer-workflow "$repo/.github/workflows/release.yml" ||
-    die '构建来源验证失败，未继续安装。请检查 gh 版本、登录和网络。'
+verify_build() {
+  # The bootstrap pins the SHA-256 of the staged verifier itself.
+  printf '%s' "$proof" | as_root "$1" verify-build "$tag" "$commit" ||
+    die 'Sigstore 构建证明核验失败，未安装。请从正式发布页重新获取安装器。'
+  echo '已核验构建来源、提交和本机架构。'
 }
 dependencies() {
-  if ! command -v nft >/dev/null; then
+  if ! command -v nft >/dev/null || ! command -v ip >/dev/null || [[ ! -s /etc/ssl/certs/ca-certificates.crt && ! -s /etc/ssl/ca-bundle.pem && ! -s /var/lib/ca-certificates/ca-bundle.pem ]]; then
     printf '正在安装 nftables 及网络工具…\n'
     # shellcheck disable=SC1091
     . /etc/os-release
@@ -132,10 +118,9 @@ download() {
       die '下载失败。请检查 GitHub 访问、DNS 和系统时间，再重跑原命令。'
   fi
   digest "$tmp/$file" || die '文件与固定的 SHA-256 不符，未运行下载的程序。'
-  if (( verify )); then provenance "$tmp/$file"; fi
 }
 deploy() {
-  local sum version
+  local sum version base=${tag%-rc.*}
   # Copy into a root-only directory on the destination filesystem. Never
   # execute as root from a user-writable download directory or a noexec /tmp.
   if [[ ! -d /usr/local/sbin ]]; then as_root install -d -m 0755 /usr/local/sbin; fi
@@ -146,10 +131,11 @@ deploy() {
   sum=$(as_root sha256sum "$stage/program")
   [[ ${sum%% *} == "$expected" ]] || die '提权后复核哈希失败，已停止。'
   version=$(as_root "$stage/program" --version)
-  [[ $version == "vps-security ${tag#v}" ]] || die '版本不匹配。'
+  [[ $version == "vps-security ${base#v}" ]] || die '版本不匹配。'
+  verify_build "$stage/program"
   if ! as_root "$stage/program" --json install >"$tmp/install.log" 2>&1; then
     cat "$tmp/install.log" >&2
-    die '安装失败。请先检查上述冲突、旧版残留或 systemd 错误。'
+    die '安装失败。请先检查上述冲突、文件归属或 systemd 错误。'
   fi
 }
 show_scope() {
@@ -161,15 +147,15 @@ show_scope() {
   printf '当前模式 %s · SSH 端口 %s\n' "$kind" "$ssh_port"
   if [[ $data == *'"feed_count":0'* ]]; then
     echo '未启用在线名单，AS31898 和 DROP 均未加载。'
-    if [[ $tag != v3.0.0 ]]; then printf '预览恢复来源  %s%s online\n' "$prefix" "$bin"; fi
+    printf '预览恢复来源  %s%s online\n' "$prefix" "$bin"
   fi
   if (( mode_set )) && [[ $mode != "$kind" ]]; then
     printf '保留 %s 模式，未按 %s 重新配置。\n' "$kind" "$mode"
-    if [[ $tag != v3.0.0 ]]; then printf '预览切换范围  %s%s scope %s\n' "$prefix" "$bin" "$mode"; fi
+    printf '预览切换范围  %s%s scope %s\n' "$prefix" "$bin" "$mode"
   fi
   if [[ $kind == host ]]; then echo '本机入站模式，未覆盖容器 DNAT 转发。'; fi
   if (( observe )) && [[ $data != *'"firewall":"observe"'* ]]; then
-    printf '当前没有切换到观察模式。切换请用  %s%s observe on\n' "$prefix" "$bin"
+    printf '当前没有切换到观察模式。切换请用  %s%s observe on --commit\n' "$prefix" "$bin"
   fi
   if [[ -n $port && $port != "$ssh_port" ]]; then echo "保留已有 SSH 端口，未改为 $port。"; fi
   if (( heal )) && [[ $data != *'"heal":true'* ]]; then echo '原有自动修复设置未改变。'; fi
@@ -185,7 +171,7 @@ show_pending() {
   seconds=$((deadline - $(date +%s)))
   (( seconds > 0 )) || die "确认已超时。请执行 ${prefix}$bin status 查看回滚结果。"
   if [[ $data == *'"firewall":"observe"'* ]]; then
-    printf '当前仅观察，不拦截。确认后可用 %s%s observe off 开启拦截。\n' "$prefix" "$bin"
+    printf '当前仅观察，不拦截。确认后可用 %s%s observe off --commit 开启拦截。\n' "$prefix" "$bin"
   elif [[ $data == *'"firewall":"enforce"'* ]]; then
     echo '拦截规则已临时生效，未确认将回滚。'
   else
@@ -205,7 +191,6 @@ main() {
     case "$1" in
       --help|-h) usage; return ;;
       --check) check=1 ;;
-      --verify) verify=1 ;;
       --observe) observe=1 ;;
       --offline) offline=1 ;;
       --heal) heal=1 ;;
@@ -239,35 +224,25 @@ main() {
     echo '检测到其他防火墙服务。保留现有服务，请核对入站范围。'
   fi
   if (( check )); then
-    if (( verify )); then die '--check 只做本地检查。请单独使用 --verify 核验来源。'; fi
-    if (( upgrade )); then echo '检测到可升级的官方 v3.0.0。'
-    elif [[ -f $bin ]]; then echo '本机已安装相同版本。'
+    if [[ -f $bin ]]; then echo '本机已安装相同版本。'
     elif [[ -n $binary ]]; then digest "$binary" || die '本地文件 SHA-256 不符。'; echo '本地程序校验通过。'
     else echo '架构受支持，尚未测试网络或下载。'; fi
     if ! command -v nft >/dev/null; then echo '正式安装时会补装 nftables。'; fi
     echo '基础检查完成，未验证内核权限，未修改系统。'
     return
   fi
-  if (( upgrade )); then
-    printf '升级 v3.0.0 到 %s，保留现有策略和上一版程序。\n' "$tag"
-    tmp=$(mktemp -d)
-    trap cleanup EXIT
-    download
-    dependencies
-    deploy
-  fi
   if [[ -f $bin ]]; then
-    if (( verify )); then provenance "$bin"; fi
+    verify_build "$bin"
     status
     if [[ $state == *'"configured":true'* ]]; then
-      if (( ! upgrade )); then echo '已安装。保留原配置，未下载、重装或重启服务。'; fi
+      echo '已安装。保留原配置，未下载、重装或重启服务。'
       if [[ $state == *'"confirmation_code":"'* ]]; then show_pending "$state"; return; fi
       if ! as_root "$bin" --json health >/dev/null; then
         as_root "$bin" health || true
         die "防护核验未通过，保留现有配置。请检查上方异常或运行 ${prefix}$bin health。"
       fi
       case "$state" in
-        *'"firewall":"observe"'*) printf '当前仅观察。开启拦截请运行 %s%s observe off\n' "$prefix" "$bin" ;;
+        *'"firewall":"observe"'*) printf '当前仅观察。开启拦截请运行 %s%s observe off --commit\n' "$prefix" "$bin" ;;
         *'"firewall":"enforce"'*) echo '当前规则已核验，处于拦截模式。' ;;
         *) die "防火墙状态异常。请先运行 ${prefix}$bin health。" ;;
       esac
@@ -299,7 +274,7 @@ main() {
     echo '正在获取 AS31898 和 Spamhaus DROP 双栈名单…'
   fi
   as_root "$bin" --json "${args[@]}" </dev/null >/dev/null ||
-    die "程序已安装，初始化未完成。请检查上方错误和 ${prefix}$bin status，修复后重跑原命令。"
+    die "程序已安装，防护尚未确认生效。请检查上方错误和 ${prefix}$bin status，修复后重跑原命令。"
   status
   show_pending "$state"
 }

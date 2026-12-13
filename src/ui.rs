@@ -4,6 +4,26 @@ pub(crate) fn local<'a>(s: &'a str, lang: &str) -> &'a str {
         return s;
     }
     match s {
+        "skip" => "跳过来源",
+        "entry" => "入口",
+        "management" => "当前 SSH 连接",
+        "action" => "动作",
+        "reason" => "原因",
+        "sysctl" => "拟设置的内核参数",
+        "no-match" => "未命中",
+        "outside-scope" => "未覆盖",
+        "exempt" => "已豁免",
+        "rate-observed" => "仅记录 SSH 超速",
+        "rate-limited" => "受 SSH 限速约束",
+        "ssh-admin" => "管理地址",
+        "global-allow" => "全局白名单",
+        "global-block" => "全局黑名单",
+        "service-allow" => "入口白名单",
+        "service-block" => "入口黑名单",
+        "conditional" => "按实际速率判断",
+        "none" => "无",
+        "unmanaged" => "未纳入防护",
+        "drop" => "丢包",
         "profile" => "防护等级",
         "mode" => "主机类型",
         "pending_until" => "待确认截止时间",
@@ -142,8 +162,38 @@ fn action(v: &Value, en: bool) {
         );
     }
 }
+fn feed_errors(v: &Value, en: bool) {
+    if let Some(errors) = v["source_errors"].as_object() {
+        for (name, e) in errors {
+            let retry = if en { "next retry" } else { "下次重试" };
+            println!(
+                "  ! {name} · {} · {retry} {}",
+                strval(&e["reason"]),
+                stamp(&e["due"])
+            );
+        }
+    }
+}
 pub(crate) fn dashboard(v: &Value, en: bool) {
     let lang = if en { "en" } else { "zh" };
+    feed_errors(v, en);
+    if let Some(rows) = v["entry_counters"].as_object().filter(|m| !m.is_empty()) {
+        println!(
+            "  {}",
+            if en {
+                "Per entry since reload"
+            } else {
+                "入口命中 · 自上次重载起"
+            }
+        );
+        for (key, val) in rows {
+            println!(
+                "    {key:20} {}  {}",
+                local(strval(&val["action"]), lang),
+                val["packets"]
+            );
+        }
+    }
     let tr = |k: &str| local(strval(&v[k]), lang);
     let flag = |k: &str| match (v[k] == true, en) {
         (true, true) => "on",
@@ -360,6 +410,35 @@ pub fn display(v: &Value, lang: &str) {
         }
         return;
     }
+    if !en && v["services"].is_array() && v.get("sources").is_some() && v.get("mode").is_some() {
+        println!(
+            "  {} · 转发 TCP {} · 全局仅观察 {}\n  可选来源  {}",
+            local(strval(&v["mode"]), lang),
+            series(&v["ports"]),
+            brief(&v["observe"], lang),
+            series(&v["sources"])
+        );
+        if let Some(rows) = v["services"].as_array() {
+            if rows.is_empty() {
+                println!("  暂无独立入口，当前使用全局规则。");
+            }
+            for rule in rows {
+                println!(
+                    "  {}  ·  跳过 {}  ·  {}  ·  白名单 {}  黑名单 {}",
+                    strval(&rule["entry"]),
+                    series(&rule["skip"]),
+                    if rule["observe"] == true || v["observe"] == true {
+                        "仅观察"
+                    } else {
+                        "执行拦截"
+                    },
+                    series(&rule["allow"]),
+                    series(&rule["block"])
+                );
+            }
+        }
+        return;
+    }
     if v["policy_action"].is_string() && !en {
         if let Some(kind) = v["removed"].as_str() {
             println!(
@@ -375,8 +454,9 @@ pub fn display(v: &Value, lang: &str) {
             println!("  SSH 信任已调整，仅影响自动封禁。")
         }
         println!(
-            "  {}  TCP {}  ·  {}  ·  {}",
+            "  {}  {} {}  ·  {}  ·  {}",
             strval(&v["source"]),
+            strval(&v["protocol"]).to_ascii_uppercase(),
             v["port"],
             if v["forward"] == true {
                 "容器转发"
@@ -397,6 +477,7 @@ pub fn display(v: &Value, lang: &str) {
                 "exempt" => "已豁免",
                 "outside-scope" => "未覆盖此转发端口",
                 "rate-limited" => "受 SSH 连接速率限制",
+                "rate-observed" => "仅记录 SSH 超速，不拦截",
                 _ => "未命中本工具的拦截规则",
             }
         );
@@ -404,11 +485,34 @@ pub fn display(v: &Value, lang: &str) {
             ("matching_block", "永久黑名单"),
             ("matching_allow", "白名单"),
             ("matching_feeds", "在线来源"),
+            ("service_allow", "入口白名单"),
+            ("service_block", "入口黑名单"),
+            ("excluded_feeds", "此入口已跳过"),
         ] {
             if v[k].as_array().is_some_and(|a| !a.is_empty()) {
                 println!("  {l}    {}", series(&v[k]))
             }
         }
+        if let Some(rows) = v["comparison"].as_array() {
+            println!("  入口对比              动作  ·  决定原因");
+            for row in rows {
+                let action = strval(&row["policy_action"]);
+                println!(
+                    "  {:20} {}  ·  {}",
+                    strval(&row["entry"]),
+                    if action == "block" {
+                        "拦截"
+                    } else {
+                        local(action, lang)
+                    },
+                    local(strval(&row["reason"]), lang)
+                );
+            }
+        }
+        println!(
+            "  {} · 仅判断本机可见来源的新连接，其他防火墙仍可能拦截。",
+            stamp(&v["checked_at"])
+        );
         if v["management_exemption"] == true {
             println!("  当前管理地址享有 SSH 豁免");
         }
@@ -474,6 +578,7 @@ pub fn display(v: &Value, lang: &str) {
             brief(&v["firewall"], lang),
             v["generation"]
         );
+        feed_errors(v, en);
         if let Some(list) = v["issues"].as_array() {
             for issue in list {
                 println!("  ! {}", brief(issue, lang));
@@ -527,7 +632,32 @@ pub fn display(v: &Value, lang: &str) {
                     } else {
                         local(name, lang)
                     };
-                    if change.get("added").is_some() {
+                    if !en && change.get("covered").is_some() {
+                        println!(
+                            "  {name}  ·  {}  ·  仍生效的来源 {}",
+                            if change["covered"] == false {
+                                "未覆盖"
+                            } else if change["observe"] == true {
+                                "仅观察"
+                            } else {
+                                "执行拦截"
+                            },
+                            series(&change["sources"])
+                        );
+                        for (key, desc) in [("before", "原规则"), ("after", "新规则")] {
+                            if change[key].is_null() {
+                                println!("    {desc}  无独立规则");
+                            } else {
+                                println!(
+                                    "    {desc}  跳过 {} · 白名单 {} · 黑名单 {} · 仅观察 {}",
+                                    series(&change[key]["skip"]),
+                                    series(&change[key]["allow"]),
+                                    series(&change[key]["block"]),
+                                    brief(&change[key]["observe"], lang)
+                                );
+                            }
+                        }
+                    } else if change.get("added").is_some() {
                         for (sign, op) in [("+", "added"), ("-", "removed")] {
                             if let Some(items) = change[op].as_array() {
                                 for item in items {

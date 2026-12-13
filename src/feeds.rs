@@ -29,6 +29,7 @@ pub fn worker(name: &str) -> Result<()> {
     let client = reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(25))
         .https_only(true)
+        .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .user_agent(concat!("VPS-Security/", env!("CARGO_PKG_VERSION")))
         .build()?;
@@ -46,8 +47,17 @@ pub fn worker(name: &str) -> Result<()> {
             json!({"ok":body["ok"],"retry":body["parameters"]["retry_after"]})
         );
     } else {
-        let r = client.get(endpoint(name)?).send()?;
-        ensure!(r.status() == 200, "feed returned {}", r.status());
+        let r = match client.get(endpoint(name)?).send() {
+            Ok(response) => response,
+            Err(e) if e.is_timeout() => std::process::exit(41),
+            Err(e) if e.is_connect() => std::process::exit(42),
+            Err(_) => std::process::exit(43),
+        };
+        match r.status().as_u16() {
+            200 => {}
+            429 => std::process::exit(44),
+            _ => std::process::exit(45),
+        }
         let mut raw = vec![];
         r.take(8388609).read_to_end(&mut raw)?;
         ensure!(
@@ -74,7 +84,19 @@ pub fn http(name: &str, input: Option<Value>) -> Result<Vec<u8>> {
         serde_json::to_writer(child.stdin.take().context("stdin")?, &v)?;
     }
     let output = child.wait_with_output()?;
-    ensure!(output.status.success(), "unprivileged {name} worker failed");
+    if !output.status.success() {
+        bail!(
+            "{}",
+            match output.status.code() {
+                Some(41) => "下载超时",
+                Some(42) => "连接失败，请检查 DNS、证书和网络",
+                Some(43) => "HTTPS 请求失败",
+                Some(44) => "来源暂时限频",
+                Some(45) => "来源返回非成功状态",
+                _ => "下载工作进程失败",
+            }
+        )
+    }
     Ok(output.stdout)
 }
 fn published(v: &Value) -> Result<i64> {
@@ -313,12 +335,13 @@ pub struct Retry {
     pub source: String,
     pub due: i64,
     pub initial: bool,
+    pub reason: String,
     asns: Vec<u32>,
     drop_feed: bool,
     dshield: bool,
 }
 impl Retry {
-    fn policy(&self) -> Policy {
+    pub(crate) fn policy(&self) -> Policy {
         Policy {
             asns: self.asns.clone(),
             drop_feed: self.drop_feed,
@@ -327,36 +350,160 @@ impl Retry {
         }
     }
 }
-fn schedule(db: &Db, p: &Policy, source: &str, initial: bool) -> Result<()> {
-    let due = if source.starts_with("DROP") {
-        db.get::<i64>(&format!("attempt-{source}"))?
-            .unwrap_or_default()
-            + 3600
-    } else {
-        0
+type Retries = BTreeMap<String, Retry>;
+pub fn retries(db: &Db) -> Result<Retries> {
+    Ok(db.get("feed-retries")?.unwrap_or_default())
+}
+pub fn soonest(db: &Db) -> Result<Option<Retry>> {
+    Ok(retries(db)?.into_values().min_by_key(|r| r.due))
+}
+fn failed(db: &Db, p: &Policy, source: &str, initial: bool, reason: &str) -> Result<Retry> {
+    let mut due = now() + 300;
+    if source.starts_with("DROP") {
+        due = due.max(
+            db.get::<i64>(&format!("attempt-{source}"))?
+                .unwrap_or_default()
+                + 3600,
+        );
     }
-    .max(now() + 300);
-    let retry = Retry {
-        source: source.to_string(),
+    Ok(Retry {
+        source: source.into(),
         due,
         initial,
+        reason: reason.into(),
         asns: p.asns.clone(),
         drop_feed: p.drop_feed,
         dshield: p.dshield,
-    };
-    db.set("feed-retry", &retry)?;
-    eprintln!(
-        "{source} 获取失败，约 {} 分钟后可由定时器重试。首次安装只缓存名单，重跑原命令启用。",
-        (due - now() + 59) / 60
+    })
+}
+fn reserve(db: &Db, label: &str) -> Result<()> {
+    if !label.starts_with("DROP") {
+        return Ok(());
+    }
+    db.tx(|| {
+        let key = format!("attempt-{label}");
+        let then = db.get::<i64>(&key)?.unwrap_or(0);
+        ensure!(now().saturating_sub(then) >= 3600, "限频，暂用有效快照");
+        db.set(&key, &now())
+    })
+}
+fn fetch(label: &str) -> Result<Feed> {
+    let bytes = http(label, None)?;
+    parse(label, &bytes).context("来源格式或网段不符合要求")
+}
+// Only I/O workers run concurrently. The parent owns DB writes and commits
+// exactly one candidate after validating all participating sources.
+fn collect(
+    db: &Db,
+    p: &Policy,
+    previous: Option<&State>,
+    scheduled: bool,
+) -> Result<(BTreeMap<String, Feed>, Vec<String>)> {
+    let names = p.sources();
+    let mut feeds = BTreeMap::new();
+    let mut stale = Vec::new();
+    let mut retry = retries(db)?;
+    let track = previous.is_none_or(|s| s.policy.sources() == names);
+    if track {
+        retry.retain(|k, r| {
+            names.contains(k) && r.policy().sources() == names && r.initial == previous.is_none()
+        });
+    }
+    let mut missing = vec![];
+    let mut count = 0;
+    for group in names.chunks(2) {
+        let results = std::thread::scope(|scope| -> Result<Vec<_>> {
+            let mut work = vec![];
+            let mut ready = vec![];
+            for label in group {
+                let prior = previous.and_then(|s| s.feeds.get(label));
+                let cached = db.get::<Feed>(&format!("feed-{label}"))?;
+                if let Some(x) = cached.as_ref().or(prior)
+                    && (0..3600).contains(&now().saturating_sub(x.fetched))
+                    && validate(label, x, prior).is_ok()
+                {
+                    ready.push((label, Ok(x.clone())));
+                    continue;
+                }
+                if scheduled && let Some(r) = retry.get(label).filter(|r| r.due > now()) {
+                    ready.push((label, Err(anyhow::anyhow!("{}", r.reason))));
+                    continue;
+                }
+                if let Err(e) = reserve(db, label) {
+                    ready.push((label, Err(e)));
+                } else {
+                    work.push((label, scope.spawn(move || fetch(label))));
+                }
+            }
+            for (label, job) in work {
+                ready.push((
+                    label,
+                    job.join().map_err(|_| anyhow::anyhow!("下载任务中止"))?,
+                ));
+            }
+            Ok(ready)
+        })?;
+        for (label, result) in results {
+            let prior = previous.and_then(|s| s.feeds.get(label));
+            let result = result.and_then(|f| {
+                validate(label, &f, prior).context("发布时间、有效期或内容校验失败")?;
+                Ok(f)
+            });
+            let f = match result {
+                Ok(f) => {
+                    if track {
+                        retry.remove(label);
+                    }
+                    let key = format!("feed-{label}");
+                    if db.get::<Feed>(&key)?.as_ref() != Some(&f) {
+                        db.set(&key, &f)?;
+                    }
+                    f
+                }
+                Err(err) => {
+                    let reason = err.to_string();
+                    let mut next = failed(db, p, label, previous.is_none(), &reason)?;
+                    if scheduled && let Some(r) = retry.get(label).filter(|r| r.due > now()) {
+                        next.due = r.due;
+                    }
+                    eprintln!(
+                        "{label} · {reason} · {} 分钟后可重试",
+                        (next.due - now() + 59) / 60
+                    );
+                    if track {
+                        retry.insert(label.clone(), next);
+                    }
+                    if let Some(f) = prior.filter(|f| validate(label, f, None).is_ok()) {
+                        stale.push(label.clone());
+                        f.clone()
+                    } else {
+                        missing.push(label.clone());
+                        continue;
+                    }
+                }
+            };
+            count += f.nets.len();
+            ensure!(count <= 300000, "combined feed budget exceeded");
+            feeds.insert(label.clone(), f);
+        }
+    }
+    if track {
+        db.set("feed-retries", &retry)?;
+    }
+    ensure!(
+        missing.is_empty(),
+        "缺少有效名单 {}，未启用新规则。检查网络后再试",
+        missing.join(", ")
     );
-    Ok(())
+    stale.sort_unstable();
+    Ok((feeds, stale))
 }
 pub fn refresh(db: &Db, scheduled: bool, approve: Option<&str>) -> Result<Value> {
     if scheduled && (db.has("pending")? || db.has("maintenance")?) {
         return Ok(Value::Null);
     }
     policy::ready(db)?;
-    let retry = db.get::<Retry>("feed-retry")?;
+    let retry = soonest(db)?;
     if !db.has("active")? && !db.has("head")? && db.generation()? == 0 {
         if !scheduled {
             return Ok(
@@ -366,11 +513,11 @@ pub fn refresh(db: &Db, scheduled: bool, approve: Option<&str>) -> Result<Value>
         if let Some(r) = retry.filter(|r| r.initial && now() >= r.due) {
             let _guard = db::named_lock("feeds")?;
             if !db.has("active")? && !db.has("pending")? && !db.has("maintenance")? {
-                build(db, r.policy(), None, None)?;
+                assemble(db, r.policy(), None, None, true)?;
                 let _writer = db::lock()?;
                 if !db.has("active")? && !db.has("pending")? {
                     db.set("prefetched", &now())?;
-                    db.del("feed-retry")?;
+                    db.del("feed-retries")?;
                 }
             }
         }
@@ -396,8 +543,7 @@ pub fn refresh(db: &Db, scheduled: bool, approve: Option<&str>) -> Result<Value>
         });
     }
     db.set("next-refresh", &(now() + 86400))?;
-    db.del("feed-retry")?;
-    let result = build(db, old.policy.clone(), Some(&old), approve)
+    let result = assemble(db, old.policy.clone(), Some(&old), approve, scheduled)
         .and_then(|s| policy::stage(db, s, old.generation, true, false));
     if result.is_err() {
         db.alert("refresh", "Feed refresh failed; inspect local logs")?;
@@ -410,67 +556,29 @@ pub fn build(
     previous: Option<&State>,
     approve: Option<&str>,
 ) -> Result<State> {
+    assemble(db, policy, previous, approve, false)
+}
+fn assemble(
+    db: &Db,
+    policy: Policy,
+    previous: Option<&State>,
+    approve: Option<&str>,
+    scheduled: bool,
+) -> Result<State> {
     policy.validate()?;
-    let mut feeds = BTreeMap::new();
-    let mut stale = vec![];
-    let mut count = 0usize;
+    let (feeds, stale) = collect(db, &policy, previous, scheduled)?;
     let mut needs = vec![];
-    for label in policy.sources() {
-        let prior = previous.and_then(|s| s.feeds.get(&label));
-        let key = format!("feed-{label}");
-        let candidate = (|| -> Result<Feed> {
-            let cached = db.get::<Feed>(&key)?;
-            if let Some(x) = cached.as_ref().or(prior)
-                && (0..3600).contains(&now().saturating_sub(x.fetched))
-                && validate(&label, x, prior).is_ok()
-            {
-                return Ok(x.clone());
-            }
-            if label.starts_with("DROP") {
-                db.tx(|| {
-                    let key = format!("attempt-{label}");
-                    let then = db.get::<i64>(&key)?.unwrap_or(0);
-                    ensure!(
-                        now().saturating_sub(then) >= 3600,
-                        "DROP 请求还需等待 {} 秒，已有缓存将继续用于防护",
-                        (then + 3600).saturating_sub(now())
-                    );
-                    db.set(&key, &now())
-                })?;
-            }
-            let f = parse(&label, &http(&label, None)?)?;
-            validate(&label, &f, prior)?;
-            db.set(&key, &f)?;
-            Ok(f)
-        })();
-        let f = match candidate {
-            Ok(f) => {
-                if let Some(old) = prior
-                    && altered(old, &f)
-                {
-                    needs.push((
-                        label.clone(),
-                        old.nets.len(),
-                        f.nets.len(),
-                        hash(&serde_json::to_vec(&f)?),
-                    ));
-                }
-                f
-            }
-            Err(e) => {
-                eprintln!("{label}: {e}");
-                if previous.is_none_or(|old| old.policy.sources() == policy.sources()) {
-                    schedule(db, &policy, &label, previous.is_none())?;
-                }
-                let f = prior.with_context(|| format!("no verified snapshot for {label}"))?;
-                validate(&label, f, None)?;
-                stale.push(label.clone());
-                f.clone()
-            }
-        };
-        count += f.nets.len();
-        ensure!(count <= 300000, "combined feed budget exceeded");
-        feeds.insert(label, f);
+    for (label, f) in &feeds {
+        if let Some(old) = previous.and_then(|s| s.feeds.get(label))
+            && altered(old, f)
+        {
+            needs.push((
+                label.clone(),
+                old.nets.len(),
+                f.nets.len(),
+                hash(&serde_json::to_vec(f)?),
+            ));
+        }
     }
     ensure!(
         feeds.is_empty() || stale.len() < feeds.len(),
