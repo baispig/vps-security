@@ -310,21 +310,39 @@ pub fn uninstall(db: &Db, purge: bool) -> Result<Value> {
     db.set("maintenance", &"uninstall")?;
     // Preflight is complete. Keep the recovery watcher until every other unit
     // has stopped. If interrupted, repeating uninstall resumes the journal.
-    for f in [
-        "refresh.timer",
-        "monitor.timer",
-        "journal.service",
-        "boot.service",
-    ] {
-        if Path::new(&format!("{UNIT}/{}", unit(f))).exists() {
-            ctl(&["disable", "--now", &unit(f)])?
+    // Stop timer triggers and their workers in one transaction. In
+    // particular, don't let another monitor start between daemon reloads.
+    let control_managed = |args: &[&str], names: &[&str]| -> Result<()> {
+        let present = names
+            .iter()
+            .map(|f| unit(f))
+            .filter(|name| Path::new(&format!("{UNIT}/{name}")).exists())
+            .collect::<Vec<_>>();
+        if !present.is_empty() {
+            let mut command = args.to_vec();
+            command.extend(present.iter().map(String::as_str));
+            ctl(&command)?;
         }
-    }
-    for f in ["monitor.service", "refresh.service"] {
-        if Path::new(&format!("{UNIT}/{}", unit(f))).exists() {
-            ctl(&["stop", &unit(f)])?
-        }
-    }
+        Ok(())
+    };
+    control_managed(
+        &["stop"],
+        &[
+            "monitor.timer",
+            "refresh.timer",
+            "monitor.service",
+            "refresh.service",
+        ],
+    )?;
+    control_managed(
+        &["disable", "--now"],
+        &[
+            "monitor.timer",
+            "refresh.timer",
+            "journal.service",
+            "boot.service",
+        ],
+    )?;
     host::transition(&baseline, &host::Baseline::default())?;
     if db.has("active")? {
         firewall::remove()?;

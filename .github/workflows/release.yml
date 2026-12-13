@@ -35,7 +35,7 @@ jobs:
           chmod +x dist/vps-security-x86_64-linux-musl
           test "$(dist/vps-security-x86_64-linux-musl --version)" = "vps-security $version"
           test -s "docs/releases/v$version.md"
-      - name: Attest both tested binaries
+      - name: Attest both release binaries
         id: binaries
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
         with:
@@ -64,7 +64,7 @@ jobs:
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
         with:
           subject-path: 'dist/*'
-      - name: Publish only the tested artifacts
+      - name: Publish the verified release artifacts
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

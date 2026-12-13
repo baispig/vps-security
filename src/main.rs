@@ -1226,6 +1226,9 @@ fn execute(db: &Db, act: Action, language: &str) -> Result<Value> {
         }
         Monitor => {
             let v = monitor::run(db)?;
+            if db.has("maintenance")? {
+                return Ok(Value::Null);
+            }
             if let Ok(mut s) = summary(db) {
                 if let Some(fields) = s.as_object_mut() {
                     fields.remove("confirmation_code");

@@ -81,4 +81,4 @@
 - [命令与状态](docs/reference.md) 说明核验范围、计数口径、日志与文件。
 - [构建、测试和 CI](docs/development.md) 区分原生架构、发行版容器与整机测试。[版本说明](docs/releases/v5.0.0.md)
 
-面向 AMD64、ARM64 的 Debian、Ubuntu 和 openSUSE。实际可用性取决于内核、nftables、网络权限和对应平台测试结果。
+v5.0.0 在 AMD64 上验证 Debian、Ubuntu 和 openSUSE。ARM64 提供构建和签名，本次发布暂缓 ARM64 运行测试，详见[平台验证范围](docs/releases/v5.0.0.md)。实际可用性取决于内核、nftables、网络权限和对应平台测试结果。

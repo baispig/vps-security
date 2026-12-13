@@ -114,11 +114,12 @@ pub fn telegram(db: &Db, action: &str) -> Result<Value> {
     )
 }
 pub fn run(db: &Db) -> Result<Value> {
-    if db.has("pending")? {
+    if db.has("pending")? || db.has("maintenance")? {
         return Ok(Value::Null);
     }
     let health = match policy::health(db, true, true) {
         Ok(v) => v,
+        Err(_) if db.has("maintenance")? || db.has("pending")? => return Ok(Value::Null),
         Err(e) => {
             db.alert("health", "Local state verification failed")?;
             drain(db)?;
@@ -172,6 +173,15 @@ pub fn run(db: &Db) -> Result<Value> {
     drain(db)?;
     Ok(health)
 }
+#[test]
+fn skip_monitor_during_uninstall() -> Result<()> {
+    let db = Db::prepare(rusqlite::Connection::open_in_memory()?)?;
+    db.set("maintenance", &"uninstall")?;
+    assert!(run(&db)?.is_null());
+    assert!(!db.has("last-check")?);
+    Ok(())
+}
+
 #[test]
 fn day_and_reset() {
     assert_eq!(day(86400), "1970-01-02");

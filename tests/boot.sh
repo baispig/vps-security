@@ -411,7 +411,7 @@ if sudo nft list tables | grep -q vps_guard5;then exit 1;fi
 leftover=$(sudo find /var/lib/vps-security-v5 -mindepth 1 -print -quit)
 if [[ -n $leftover ]];then echo "unexpected file after purge: $leftover";exit 1;fi
 if sudo systemctl --failed --no-legend |grep -q vps-security;then
-  sudo journalctl -b -u vps-security-recovery --no-pager |tail -20
+  sudo journalctl -b -u vps-security-recovery -u vps-security-monitor -u vps-security-refresh --no-pager |tail -40
   exit 1
 fi
 echo 'PASS fresh SSH, recovery at boot, TTL, monitor and purge'
