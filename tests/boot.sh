@@ -238,6 +238,7 @@ guest 'bash -se' <<'GUEST'
 set -euo pipefail
 v(){ sudo --preserve-env=SSH_CONNECTION /usr/local/sbin/vps-security --json "$@"; }
 sudo systemctl show -p Result -p ExecMainStatus -p ExecMainStartTimestamp vps-security-boot.service
+test "$(sudo systemctl show -p Result --value vps-security-boot.service)" = success
 v status | grep 'rolled_back' | grep '"pending_until":null'
 v health
 v bans | grep '192.0.2.88'

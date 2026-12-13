@@ -212,7 +212,7 @@ pub fn timed(b: &Ban, exists: bool) -> Result<()> {
     }
     crate::netlink::change(b, exists)
 }
-fn render(s: &State, bans: &[Ban], replace: bool, previous: Option<u16>) -> Result<String> {
+fn render(s: &State, replace: bool, previous: Option<u16>) -> Result<String> {
     let p = &s.policy;
     s.valid()?;
     let mut t = String::new();
@@ -394,10 +394,43 @@ fn render(s: &State, bans: &[Ban], replace: bool, previous: Option<u16>) -> Resu
     }
     t += "}\n";
     t += &static_sets(s);
-    for b in bans.iter().filter(|b| b.until > now()) {
-        t += &insert(b)?;
-    }
     Ok(t)
+}
+// nft takes relative timeouts. A large ruleset or a slow boot can take
+// seconds even in check mode. Recompute from absolute deadlines before
+// submitting, without re-rendering the static part of the transaction.
+fn commit_timed(mut data: String, bans: &[Ban]) -> Result<()> {
+    let base = data.len();
+    for check in [true, false] {
+        data.truncate(base);
+        for b in bans.iter().filter(|b| b.until > now()) {
+            data += &insert(b)?;
+        }
+        submit(&data, check)?;
+    }
+    Ok(())
+}
+
+// Even the real commit can take longer than the TTL verification window.
+// Only the writer of a fresh transaction may correct it. Small batches
+// use atomic point replacements, larger ones use one dynamic-only replay.
+// Ordinary health checks still report drift without modifying anything.
+pub(super) fn verify_applied_timers(bans: &[Ban]) -> Result<()> {
+    if bans.iter().all(Ban::permanent) || stable_timed(bans)? {
+        return Ok(());
+    }
+    let live = || bans.iter().filter(|b| !b.permanent() && b.until > now());
+    if live().count() > 64
+        || live().try_for_each(|b| timed(b, true)).is_err()
+        || !stable_timed(bans)?
+    {
+        reconcile(bans)?;
+        ensure!(
+            stable_timed(bans)?,
+            "expiry verification failed after timed set replay"
+        );
+    }
+    Ok(())
 }
 pub fn apply(s: &mut State, bans: &[Ban]) -> Result<()> {
     apply_ports(s, bans, None)
@@ -408,8 +441,9 @@ pub fn apply_ports(s: &mut State, bans: &[Ban], previous: Option<u16>) -> Result
         own()?;
     }
     s.partitions = layout(s);
-    let data = render(s, bans, active, previous)?;
-    commit(&data)?;
+    let data = render(s, active, previous)?;
+    commit_timed(data, bans)?;
+    verify_applied_timers(bans)?;
     s.kernel = fingerprint()?;
     Ok(())
 }
@@ -421,17 +455,14 @@ pub fn reconcile(bans: &[Ban]) -> Result<()> {
     ] {
         data += &format!("flush set inet {TABLE} {name}\n")
     }
-    for b in bans.iter().filter(|b| b.until > now()) {
-        data += &insert(b)?
-    }
-    commit(&data)
+    commit_timed(data, bans)
 }
 #[test]
 fn valid_scope() -> Result<()> {
     let mut s = State::default();
     s.policy.asns.clear();
     s.policy.drop_feed = false;
-    let x = render(&s, &[], false, None)?;
+    let x = render(&s, false, None)?;
     assert!(!x.contains("hook forward"));
     assert!(!x.contains("flush ruleset"));
     s.policy.mode = "docker".into();
@@ -439,7 +470,7 @@ fn valid_scope() -> Result<()> {
     s.policy.profile = "custom".into();
     s.policy.guard = true;
     s.policy.observe = true;
-    let x = render(&s, &[], false, None)?;
+    let x = render(&s, false, None)?;
     assert!(x.contains("ct original proto-dst { 443 }"));
     assert!(x.contains("counter name observed return"));
     assert!(x.contains("goto forward_sources"));

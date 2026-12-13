@@ -113,6 +113,30 @@ mod kernel_tests {
         assert!(firewall::timed_matches(&[permanent.clone()])?);
         firewall::apply(&mut s, &[permanent.clone()])?;
         assert!(firewall::timed_matches(&[permanent.clone()])?);
+        // Simulate a slow full commit. The relative kernel timeout is
+        // longer than the deadline retained by the writer.
+        let expires = Ban {
+            kind: "manual".into(),
+            network: net("192.0.2.88")?,
+            until: now() + 1800,
+        };
+        let intended = [permanent.clone(), expires.clone()];
+        let late = Ban {
+            until: expires.until + 15,
+            ..expires.clone()
+        };
+        firewall::timed(&late, false)?;
+        assert!(!firewall::timed_matches(&intended)?);
+        firewall::verify_applied_timers(&intended)?;
+        assert!(firewall::timed_matches(&intended)?);
+        assert_eq!(firewall::status(&s)?, "enforce");
+        firewall::timed(
+            &Ban {
+                until: 0,
+                ..expires
+            },
+            true,
+        )?;
         permanent.until = 0;
         firewall::timed(&permanent, true)?;
         let old = s.clone();
