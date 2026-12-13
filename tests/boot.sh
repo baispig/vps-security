@@ -79,8 +79,11 @@ if [[ -r /dev/kvm && -w /dev/kvm ]];then accel=(-accel kvm -cpu host);fi
 cpus=2 ram=1024
 if [[ ${VPS_LARGE:-0} == 1 ]]; then ram=3072; fi
 if [[ ${VPS_SMALL:-0} == 1 ]]; then cpus=1 ram=512; fi
+# These guests boot from the verified disk. A PXE option ROM is optional in
+# QEMU packages and is not needed for the two loopback SSH forwards.
 "qemu-system-$arch" "${accel[@]}" "${machine[@]}" -smp "$cpus" -m "$ram" -display none -monitor none \
-  -serial file:console.log -nic "user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:$(cat port)-:22,hostfwd=tcp:127.0.0.1:$(cat port2)-:22442" \
+  -serial file:console.log -device virtio-net-pci,netdev=ssh,romfile= \
+  -netdev "user,id=ssh,hostfwd=tcp:127.0.0.1:$(cat port)-:22,hostfwd=tcp:127.0.0.1:$(cat port2)-:22442" \
   -drive file=root.img,format=qcow2,if=virtio -drive file=seed.img,format=raw,if=virtio,readonly=on &
 vm=$!
 wait_boot(){
