@@ -90,7 +90,10 @@ guest 'cat >vps && chmod 700 vps' < "$bin"
 if [[ -n $predecessor ]]; then guest 'cat >previous && chmod 700 previous' < "$predecessor"; fi
 # Bind the installer fixture to this build. The guest must validate its local copy.
 hash=$(sha256sum < "$bin")
-version=$("$bin" --version)
+# GitHub artifact downloads do not preserve the executable bit. Probe the
+# executable copy in the guest, exactly where it will be installed.
+version=$(guest './vps --version')
+[[ $version =~ ^vps-security[[:space:]]3[.][0-9]+[.][0-9]+$ ]]
 sed -e "s/^tag=.*/tag=v${version#* }/" -e "s/^sha_x86_64=.*/sha_x86_64=${hash%% *}/" "$installer" | guest 'cat >installer'
 guest 'bash -se' <<'GUEST'
 set -euo pipefail
