@@ -2,18 +2,30 @@
 
 [首页](../README.md) · [故障排查](troubleshooting.md)
 
-以下命令固定到 v5.0.0 正式发布附件。源码构建请看[测试说明](development.md)。任选一条，在目标主机 Bash 运行。不要把多条命令连续执行。
+以下命令固定到 v5.1.0 正式发布附件。源码构建请看[测试说明](development.md)。任选一条，在目标主机 Bash 运行。不要把多条命令连续执行。
 
 ## 普通 VPS
 
 ```bash
-(s=$(curl -qfsSL https://github.com/baispig/vps-security/releases/download/v5.0.0/install.sh) && bash -c "$s" --)
+(s=$(curl -qfsSL https://github.com/baispig/vps-security/releases/download/v5.1.0/install.sh) && bash -c "$s" --)
 ```
+
+## 已装 v5.0.0
+
+先运行 `sudo vps-security update --check` 查看可用版本，运行 `sudo vps-security update` 升级。核对 `sudo vps-security --version` 后，从菜单 **10 → 1** 预览推荐策略并确认。升级保留旧策略和已生效的封禁。不要用新版本安装脚本覆盖旧程序。
+
+## 共用出口，先不开自动封禁
+
+```bash
+(s=$(curl -qfsSL https://github.com/baispig/vps-security/releases/download/v5.1.0/install.sh) && bash -c "$s" -- --no-auto-ban)
+```
+
+初装默认开启 SSH 限速及自动封禁。上面这条命令保留 SSH 限速和普通名单拦截，暂停新增 SSH 自动封禁。以后在菜单 10 选择推荐或限时。若整台主机需先观察，请用下方的 `--observe`。
 
 ## 只检查环境
 
 ```bash
-(s=$(curl -qfsSL https://github.com/baispig/vps-security/releases/download/v5.0.0/install.sh) && bash -c "$s" -- --check)
+(s=$(curl -qfsSL https://github.com/baispig/vps-security/releases/download/v5.1.0/install.sh) && bash -c "$s" -- --check)
 ```
 
 基础检查不会改系统，也不会验证网络可达性、内核权限或所有资源归属。
@@ -21,7 +33,7 @@
 ## 首次只观察
 
 ```bash
-(s=$(curl -qfsSL https://github.com/baispig/vps-security/releases/download/v5.0.0/install.sh) && bash -c "$s" -- --observe)
+(s=$(curl -qfsSL https://github.com/baispig/vps-security/releases/download/v5.1.0/install.sh) && bash -c "$s" -- --observe)
 ```
 
 观察模式记录命中，不执行本工具的丢包动作。查看 `sudo vps-security status`。准备好后从菜单 20 预览并切换到实际拦截。
@@ -29,11 +41,11 @@
 ## Docker 或 Podman 主机
 
 ```bash
-(s=$(curl -qfsSL https://github.com/baispig/vps-security/releases/download/v5.0.0/install.sh) && bash -c "$s" -- --mode docker)
+(s=$(curl -qfsSL https://github.com/baispig/vps-security/releases/download/v5.1.0/install.sh) && bash -c "$s" -- --mode docker)
 ```
 
 ```bash
-(s=$(curl -qfsSL https://github.com/baispig/vps-security/releases/download/v5.0.0/install.sh) && bash -c "$s" -- --mode podman)
+(s=$(curl -qfsSL https://github.com/baispig/vps-security/releases/download/v5.1.0/install.sh) && bash -c "$s" -- --mode podman)
 ```
 
 默认额外覆盖 DNAT 外部 TCP 80 和 443。`--mode auto` 依据本机常用运行时套接字判断，仍需核对实际网络路径。其他端口、UDP、反向代理和 rootless 网络见[入口规则](policy.md)。
@@ -59,6 +71,6 @@ bash install.sh --binary "./vps-security-$(uname -m)-linux-musl" --offline
 一键方式信任 GitHub 交付的安装脚本及其内置摘要。程序对自身的证明检查不能替代独立核验安装器。希望独立验证的管理员可在可信机器上用已登录的 GitHub CLI 核验来源，把 `SHA` 设为独立核对的发布提交全长摘要，再执行以下命令。普通安装无需 GitHub 账号。
 
 ```bash
-gh attestation verify install.sh --repo baispig/vps-security --source-ref refs/tags/v5.0.0 --source-digest "$SHA"
-gh attestation verify "./vps-security-$(uname -m)-linux-musl" --repo baispig/vps-security --source-ref refs/tags/v5.0.0 --source-digest "$SHA"
+gh attestation verify install.sh --repo baispig/vps-security --source-ref refs/tags/v5.1.0 --source-digest "$SHA"
+gh attestation verify "./vps-security-$(uname -m)-linux-musl" --repo baispig/vps-security --source-ref refs/tags/v5.1.0 --source-digest "$SHA"
 ```

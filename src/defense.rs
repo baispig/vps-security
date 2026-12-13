@@ -98,8 +98,70 @@ impl Response {
         }
     }
 }
+// Apply only the SSH controls. Imported policies and existing installs keep
+// their persisted settings until the operator explicitly selects a preset.
+pub fn recommended(p: &mut Policy, permanent: bool) {
+    let defaults = Settings::default();
+    let d = &mut p.defense;
+    d.fast = Block;
+    d.slow = Block;
+    d.attempts = defaults.attempts;
+    d.window = defaults.window;
+    d.slow_attempts = defaults.slow_attempts;
+    d.slow_window = defaults.slow_window;
+    d.ladder = defaults.ladder;
+    d.permanent_after = permanent.then_some(5);
+    p.guard = true;
+    p.rate = true;
+    p.profile = "custom".into();
+}
+pub fn fresh() -> Policy {
+    let mut p = Policy::default();
+    recommended(&mut p, true);
+    p
+}
+pub fn observed(p: &Policy) -> bool {
+    p.observe || p.services.iter().any(|r| r.entry.ssh(p) && r.observe)
+}
+pub fn mode(p: &Policy) -> &'static str {
+    if !p.guard {
+        "paused"
+    } else if p.defense.fast != Block && p.defense.slow != Block {
+        "passive"
+    } else if observed(p) {
+        "observe"
+    } else {
+        "enabled"
+    }
+}
+pub fn journal_active() -> bool {
+    capture(
+        "systemctl",
+        &["is-active", "--quiet", "vps-security-journal.service"],
+    )
+    .is_some()
+}
+
 pub fn configured(p: &mut Policy, key: &str, value: &str) -> Result<()> {
     match key {
+        "recommended" | "limited" | "pause" | "resume" => {
+            ensure!(value.is_empty(), "unexpected argument");
+            if matches!(key, "pause" | "resume") {
+                if key == "resume" {
+                    ensure!(
+                        p.defense.fast == Block || p.defense.slow == Block,
+                        "没有已配置的封禁场景，请选择推荐方案或调整场景"
+                    );
+                }
+                let enabled = key == "resume";
+                if p.guard != enabled {
+                    p.guard = enabled;
+                    p.profile = "custom".into();
+                }
+            } else {
+                recommended(p, key == "recommended");
+            }
+        }
         "stable" | "strict" => {
             p.defense.ladder = Settings::default().ladder;
             p.defense.permanent_after = None;
@@ -176,7 +238,7 @@ pub fn detect(db: &Db, p: &Policy, ip: IpAddr, at: i64) -> Result<Option<Decisio
     }
     let d = &p.defense;
     let ssh = p.services.iter().find(|r| r.entry.ssh(p));
-    let observe = p.observe || ssh.is_some_and(|r| r.observe);
+    let observe = observed(p);
     if d.distributed != Off && at >= db.get::<i64>("distributed-until")?.unwrap_or(0) {
         let total:i64=db.0.query_row("SELECT count(*) FROM (SELECT DISTINCT origin FROM events INDEXED BY events_kind_time WHERE kind='failed' AND at>=?1 LIMIT ?2)",params![at-i64::from(d.distributed_window),d.distinct],|r|r.get(0))?;
         if total >= i64::from(d.distinct) {
@@ -272,7 +334,7 @@ fn observed_detection_and_repeated_bans() -> Result<()> {
         ingress::rule_mut(&mut p, "host/tcp/22".parse()?).observe = !global;
         let e = detect(&db, &p, ip, t)?.unwrap();
         assert!(e.simulate);
-        assert_eq!(db.count_bans()?, 0);
+        assert_eq!(db.ban_counts()?.0, 0);
     }
     p.services.clear();
     p.defense.permanent_after = Some(2);
@@ -303,5 +365,40 @@ fn passive_signals_never_ban() -> Result<()> {
         success(&db, &p, &key, true, t)?;
     }
     assert_eq!(incidents::totals(&db)?, [0, 4, 3, 0]);
+    Ok(())
+}
+
+#[test]
+fn recommended_escalation_and_exemptions() -> Result<()> {
+    let db = Db::prepare(rusqlite::Connection::open_in_memory()?)?;
+    let mut p = fresh();
+    let ip: IpAddr = "192.0.2.42".parse()?;
+    let key = p.scope(ip).to_string();
+    assert!(p.guard && p.rate && !p.heal);
+    assert_eq!(config::parse(&config::export(&p, 0)?)?.0, p);
+    let t = now();
+    for i in 1..=11 {
+        db.event(t - i * 3600, "failed", &key, 0)?;
+    }
+    assert!(detect(&db, &p, ip, t)?.is_none());
+    db.event(t, "failed", &key, 0)?;
+    let first = detect(&db, &p, ip, t)?.unwrap().ban;
+    assert!((3598..=3600).contains(&(first.until - now())));
+    for _ in 0..4 {
+        db.0.execute("INSERT INTO penalties VALUES(?,?)", params![key, t - 86401])?;
+    }
+    assert!(detect(&db, &p, ip, t)?.unwrap().ban.permanent());
+    p.admin = Some(ip);
+    assert!(detect(&db, &p, ip, t)?.is_none());
+    p.admin = None;
+    configured(&mut p, "limited", "")?;
+    assert!(!detect(&db, &p, ip, t)?.unwrap().ban.permanent());
+    configured(&mut p, "pause", "")?;
+    assert!(p.rate && detect(&db, &p, ip, t)?.is_none());
+    p.observe = true;
+    p.heal = true;
+    p.defense.listener = Off;
+    configured(&mut p, "recommended", "")?;
+    assert!(p.heal && p.defense.listener == Off && detect(&db, &p, ip, t)?.unwrap().simulate);
     Ok(())
 }

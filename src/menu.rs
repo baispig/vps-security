@@ -115,9 +115,9 @@ const GROUPS: [Group; 8] = [
             ),
             Item(
                 Escalate,
-                "递进封禁",
-                "Escalation",
-                "永久 自动封禁 时长 策略 strict stable",
+                "SSH自动防御",
+                "SSH defense",
+                "永久 递进封禁 自动封禁 恶意登录 爆破 登录失败 时长 限速 推荐 guard strict stable",
             ),
         ],
     ),

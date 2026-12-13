@@ -262,6 +262,19 @@ pub(crate) fn dashboard(v: &Value, en: bool) {
         _ => "关",
     };
     if v["configured"] == true {
+        if v["today_failed_utc"].is_number() {
+            if en {
+                println!(
+                    "  SSH failures today (UTC) {} · active auto-bans {} · permanent {}",
+                    v["today_failed_utc"], v["auto_bans"], v["permanent_auto"]
+                );
+            } else {
+                println!(
+                    "  今日 SSH 失败 (UTC) {}  │  当前自动封禁 {}  │  其中永久 {}",
+                    v["today_failed_utc"], v["auto_bans"], v["permanent_auto"]
+                );
+            }
+        }
         let last = &v["last_deep_check"];
         let age = last["at"]
             .as_i64()
@@ -289,11 +302,11 @@ pub(crate) fn dashboard(v: &Value, en: bool) {
                 "  {} · TCP DNAT {ports} · SSH {} · guard {} · rate {}",
                 tr("mode"),
                 v["ssh"],
-                flag("guard"),
+                defense_label(v, en),
                 flag("rate")
             );
             println!(
-                "  hardening {} · repair {} · Telegram {} · timed {}",
+                "  hardening {} · repair {} · Telegram {} · Dynamic {}",
                 flag("harden"),
                 flag("heal"),
                 flag("telegram"),
@@ -319,11 +332,11 @@ pub(crate) fn dashboard(v: &Value, en: bool) {
                 "  {}  │  TCP 转发 {ports}  │  SSH {} · 自动封禁 {} · 限速 {}",
                 tr("mode"),
                 v["ssh"],
-                flag("guard"),
+                defense_label(v, en),
                 flag("rate")
             );
             println!(
-                "  内核加固 {}  │  自动修复 {}  │  Telegram {}  │  限时条目 {}",
+                "  内核加固 {}  │  自动修复 {}  │  Telegram {}  │  动态条目 {}",
                 flag("harden"),
                 flag("heal"),
                 flag("telegram"),
@@ -457,8 +470,151 @@ fn entries(rows: &[Value], lang: &str) {
         }
     }
 }
+pub(crate) fn defense_label(v: &Value, en: bool) -> &'static str {
+    let pair = if v["pending_defense"] == true || v["pending_until"].is_number() {
+        ("待确认", "Pending")
+    } else {
+        match strval(&v["ssh_defense"]) {
+            "enabled" if v["journal_active"] == false || v["verification"] == "fault" => {
+                ("待检查", "Check")
+            }
+            "enabled" => ("启用", "On"),
+            "observe" => ("仅观察", "Observe"),
+            "paused" => ("暂停", "Paused"),
+            "passive" => ("无封禁场景", "Passive"),
+            _ => ("未知", "Unknown"),
+        }
+    };
+    if en { pair.1 } else { pair.0 }
+}
+fn defense_card(v: &Value, lang: &str) {
+    let en = lang == "en";
+    let tr = |zh: &'static str, eng: &'static str| if en { eng } else { zh };
+    let d = &v["defense"];
+    let span = |seconds: &Value| {
+        let n = seconds.as_u64().unwrap_or(0);
+        for (base, unit) in [
+            (86400, tr("天", "d")),
+            (3600, tr("小时", "h")),
+            (60, tr("分钟", "m")),
+        ] {
+            if n.is_multiple_of(base) {
+                return format!("{}{unit}", n / base);
+            }
+        }
+        format!("{n}{}", tr("秒", "s"))
+    };
+    let flag = |name: &str| {
+        if v[name] == true {
+            tr("开", "on")
+        } else {
+            tr("关", "off")
+        }
+    };
+    println!(
+        "  SSH TCP {}  ·  {} {}  ·  {} {}",
+        v["ssh"],
+        tr("自动封禁", "Auto-ban"),
+        defense_label(v, en),
+        tr("限速配置", "Rate limit"),
+        flag("rate")
+    );
+    if v["journal_active"] != true {
+        println!(
+            "  ! {}",
+            tr(
+                "SSH 日志监听未运行或不可用，检查 01 和 vps-security-journal.service",
+                "Check 01 and vps-security-journal.service. Listener not active or unavailable."
+            )
+        );
+    }
+    if v["pending_defense"] == true {
+        println!(
+            "  ! {}",
+            tr(
+                "待确认期间暂缓处理新日志，以下为待确认策略。",
+                "Processing paused. Showing pending policy."
+            )
+        );
+    }
+    if v["ssh_observe"] == true {
+        println!(
+            "  ! {}",
+            if v["global_observe"] == true {
+                tr(
+                    "全局仅观察。请先核对入口，再用 20 开启拦截。",
+                    "Global observe mode. Review scope before switching with 20.",
+                )
+            } else {
+                tr(
+                    "SSH 入口仅观察，17 查看端口规则。",
+                    "SSH observe-only. See 17 for port rules.",
+                )
+            }
+        );
+    }
+    for (key, hits, window) in [
+        ("fast", "attempts", "window"),
+        ("slow", "slow_attempts", "slow_window"),
+    ] {
+        let action = if d[key] == "block" {
+            tr("自动封禁", "ban")
+        } else {
+            local(strval(&d[key]), lang)
+        };
+        println!(
+            "  {}  {} / {}  →  {action}",
+            local(key, lang),
+            d[hits],
+            span(&d[window])
+        );
+    }
+    println!(
+        "  {}  {}  ·  {}  {}",
+        local("distributed", lang),
+        local(strval(&d["distributed"]), lang),
+        local("new_login", lang),
+        local(strval(&d["new_login"]), lang)
+    );
+    let ladder = d["ladder"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(span)
+        .collect::<Vec<_>>()
+        .join(" → ");
+    println!("  {}  {ladder}", tr("期限", "Escalation"));
+    if let Some(n) = d["permanent_after"].as_u64() {
+        if en {
+            println!("  Permanent for single IPs from strike {n} in 90 days. Prefix bans expire.");
+        } else {
+            println!("  90 天内第 {n} 次处罚起永久封单 IP，聚合网段仍限时。");
+        }
+    } else {
+        println!(
+            "  {}",
+            tr(
+                "达到最后一级后，继续使用该期限。",
+                "Further strikes repeat the last duration."
+            )
+        );
+    }
+    println!(
+        "  {} {}  ·  {} {}  ·  {} {}",
+        tr("今日失败 UTC", "Failures today UTC"),
+        v["today_failed_utc"],
+        tr("当前自动封禁", "Active auto-bans"),
+        v["auto_bans"],
+        tr("其中永久", "Permanent"),
+        v["permanent_auto"]
+    );
+}
 pub fn display(v: &Value, lang: &str) {
     let en = lang == "en";
+    if v["defense"].is_object() && v["ssh_defense"].is_string() {
+        defense_card(v, lang);
+        return;
+    }
     if v["changes"].is_object()
         && let Some(port) = v["ssh_move"]["to"].as_u64()
     {
@@ -716,6 +872,22 @@ pub fn display(v: &Value, lang: &str) {
                 && let Some(changes) = x.as_object()
             {
                 for (name, change) in changes {
+                    if name == "defense"
+                        && let Some(next) = change["after"].as_object()
+                    {
+                        for (field, value) in next {
+                            let old = &change["before"][field];
+                            if old != value {
+                                println!(
+                                    "  {}  {} → {}",
+                                    local(field, lang),
+                                    brief(old, lang),
+                                    brief(value, lang)
+                                );
+                            }
+                        }
+                        continue;
+                    }
                     let name = if !en && name == "ports" {
                         "转发端口"
                     } else {

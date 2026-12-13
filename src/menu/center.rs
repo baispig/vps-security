@@ -79,37 +79,58 @@ impl Console<'_> {
             Keys => {
                 self.run_cli(["keys"])?;
             }
-            Behavior | Escalate => {
-                self.run_cli(["defense"])?;
-                if task == Escalate {
-                    println!(
-                        "  {}",
+            Escalate => {
+                if !self.run_cli(["defense"])? {
+                    return Ok(Pause);
+                }
+                let enabled = self.db.head()?.policy.guard;
+                let choice = field!(self.pick(
+                    tr("SSH 防御", "SSH defense"),
+                    &[
                         tr(
-                            "仅针对可归因的 SSH 失败。两种预设均启用自动防御。",
-                            "Attributable SSH failures only. Both presets enable the guard."
-                        )
-                    );
-                    let i = field!(self.pick(
-                        tr("期限策略", "Ladder"),
-                        &[
+                            "推荐 · 限速和两种自动封禁，第 5 次处罚起永久封单 IP",
+                            "Recommended · limit rate, ban fast + slow, permanent on strike 5"
+                        ),
+                        tr(
+                            "限时 · 相同检测和限速，最长 30 天",
+                            "Limited · same checks and rate limit, up to 30 days"
+                        ),
+                        if enabled {
                             tr(
-                                "稳健 · 1 小时 → 1 天 → 7 天 → 30 天",
-                                "Stable · 1h / 1d / 7d / 30d"
-                            ),
-                            tr(
-                                "严格 · 第 5 次起永久封禁单 IP",
-                                "Strict · permanent IP ban on strike 5"
-                            ),
-                            tr(
-                                "自定义 · 逐级设置秒数与永久门槛",
-                                "Custom · seconds and repeat limit"
+                                "暂停新封禁 · 已有封禁和限速不变",
+                                "Pause new bans · keep existing bans and rate settings",
                             )
-                        ]
-                    ));
-                    let mut args = vec!["defense".into()];
-                    if i < 3 {
-                        args.push(if i == 1 { "stable" } else { "strict" }.into())
-                    } else {
+                        } else {
+                            tr(
+                                "按原有场景恢复自动封禁 · 限速不变",
+                                "Resume saved detection settings · keep rate limit",
+                            )
+                        },
+                        tr("自定义递进期限", "Customize escalation"),
+                        tr("调整各场景动作", "Detection actions"),
+                        tr("查看当前封禁", "Active bans"),
+                        tr("解除误封", "Unblock an address"),
+                        tr("调整限速、自愈和防护等级", "Rate limit and repair presets"),
+                    ]
+                ));
+                match choice {
+                    1..=3 => {
+                        return self.preview(vec![
+                            "defense".into(),
+                            [
+                                "recommended",
+                                "limited",
+                                if enabled { "pause" } else { "resume" },
+                            ][choice - 1]
+                                .into(),
+                        ]);
+                    }
+                    5 => return self.run(Behavior, None),
+                    6 => return self.run(Timed, None),
+                    7 => return self.run(Unban, None),
+                    8 => return self.run(Profile, None),
+                    _ => {
+                        let mut args = vec!["defense".into()];
                         let mut d = self.db.head()?.policy.defense;
                         let durations = field!(self.value(tr(
                             "递增秒数，逗号分隔",
@@ -126,8 +147,13 @@ impl Console<'_> {
                         d.permanent_after = if k == "n" { None } else { Some(k.parse()?) };
                         d.validate()?;
                         args.extend(["custom".into(), toml::to_string(&d)?]);
+                        return self.preview(args);
                     }
-                    return self.preview(args);
+                }
+            }
+            Behavior => {
+                if !self.run_cli(["defense"])? {
+                    return Ok(Pause);
                 }
                 let i = field!(self.pick(
                     tr("检测场景", "Scenario"),

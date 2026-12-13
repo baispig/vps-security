@@ -105,7 +105,27 @@ try:
     assert "场景" in send("29", "检测场景 > ")
     assert "自动封禁" not in send("3", "处理方式 > ")
     send("0", home)
-    assert "严格" in send("10", "期限策略 > ")
+    assert "SSH自动防御" in screen and "今日失败" in screen and "日志监听" in screen
+    initial = command("defense")
+    assert initial["guard"] and initial["rate"] and initial["defense"]["slow"] == "block"
+    panel = send("10", "SSH 防御 > ")
+    assert "推荐" in panel and "90 天内第 5 次" in panel and "低频失败" in panel
+    send("3", "[y/N] > ")
+    send("n", home)
+    assert command("defense") == initial
+    send("10", "SSH 防御 > ")
+    send("3", "[y/N] > ")
+    send("y", "回车返回首页 > ")
+    assert command("defense")["ssh_defense"] == "paused"
+    send("", home)
+    send("10", "SSH 防御 > ")
+    preview = send("1", "[y/N] > ")
+    assert "第 5 次处罚" in preview and "共享出口" in preview
+    send("y", "回车返回首页 > ")
+    assert command("defense") == initial
+    send("", home)
+    send("10", "SSH 防御 > ")
+    send("5", "检测场景 > ")
     send("0", home)
     assert "导出" in send("05", "事件操作 > ")
     send("0", home)
@@ -169,7 +189,7 @@ try:
     diff = send("192.0.2.64/27", "[y/N] > ")
     assert "仅移除此处" in diff and "host/tcp/22" in diff
     send("y", "回车返回首页 > ")
-    assert command("check", "192.0.2.78", "--port", "22")["decision"] == "no-match"
+    assert command("check", "192.0.2.78", "--port", "22")["decision"] == "rate-limited"
     command("service", "host/tcp/22", "--remove", "--commit")
     send("", home)
     send("31", "导出策略 > ")

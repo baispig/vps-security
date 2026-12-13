@@ -194,6 +194,44 @@ impl Console<'_> {
             self.paint("1;36", self.tr("即将更改", "Review changes")),
             doc["base_generation"]
         );
+        if args[0] == "defense" {
+            let policy = self.db.head()?.policy;
+            println!(
+                "  SSH TCP {}  ·  {}",
+                policy.ssh_port,
+                self.tr(
+                    "保留已有封禁，08 可解封",
+                    "Existing bans stay. Use 08 to unblock."
+                )
+            );
+            if defense::observed(&policy) {
+                println!(
+                    "  ! {}",
+                    self.tr(
+                        "SSH 仍为观察模式。全局见 20，独立入口见 17。",
+                        "SSH remains observe-only. See 20 for global, 17 for the entry."
+                    )
+                );
+            }
+            if matches!(args[1].as_str(), "recommended" | "limited") {
+                println!(
+                    "  {}",
+                    self.tr(
+                        "10 分钟失败 5 次或 24 小时失败 12 次。共享出口可能连带影响其他用户。",
+                        "5 failures in 10m or 12 in 24h. A shared address affects other users."
+                    )
+                );
+                if args[1] == "recommended" {
+                    println!(
+                        "  {}",
+                        self.tr(
+                            "90 天内第 5 次处罚起永久封禁单 IP，聚合网段仍限时。",
+                            "Strike 5 in 90 days permanently bans individual IPs only."
+                        )
+                    );
+                }
+            }
+        }
         if args[0] == "list" {
             let scope = args.windows(2).find(|arg| arg[0] == "--entry").map_or(
                 self.tr("全局 · 所有受管入口", "Global · all covered entries"),
@@ -1093,10 +1131,13 @@ impl Console<'_> {
                             "轻量   关闭 SSH 限速、自动封禁和自愈",
                             "Light · no SSH rate limit, auto-ban or repair"
                         ),
-                        tr("标准   SSH 限速和自愈", "Standard · rate limit and repair"),
                         tr(
-                            "严格   标准设置加 SSH 自动封禁",
-                            "Strict · standard plus SSH auto-ban"
+                            "标准   开启限速和自愈，暂停自动封禁",
+                            "Standard · rate limit and repair, no new bans"
+                        ),
+                        tr(
+                            "严格   开启限速、自愈和守卫，保留场景与期限",
+                            "Strict · rate, repair and guard, keep detection actions"
                         )
                     ]
                 ));

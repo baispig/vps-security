@@ -237,12 +237,21 @@ impl Db {
             until: 0,
         })
     }
-    pub fn count_bans(&self) -> Result<i64> {
-        Ok(self
-            .0
-            .query_row("SELECT COUNT(*) FROM bans WHERE until>?", [now()], |r| {
-                r.get(0)
-            })?)
+    // Read only aggregate values. Never load the policy lists to paint the home screen.
+    pub fn ban_counts(&self) -> Result<(i64, i64, i64)> {
+        Ok(self.0.query_row(
+            "SELECT count(*),count(*) FILTER (WHERE kind='auto'),
+             count(*) FILTER (WHERE kind='auto' AND until=?2) FROM bans WHERE until>?1",
+            rusqlite::params![now(), i64::MAX],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?)
+    }
+    pub fn today_failed(&self) -> Result<i64> {
+        Ok(self.0.query_row(
+            "SELECT coalesce((SELECT failed FROM days WHERE day=?),0)",
+            [monitor::day(now())],
+            |r| r.get(0),
+        )?)
     }
     pub fn has_ban(&self, b: &Ban) -> Result<bool> {
         Ok(self.0.query_row(

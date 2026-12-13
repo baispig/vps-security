@@ -203,6 +203,55 @@ pub fn listen(db: &Db) -> Result<()> {
     db.del("cursor")?;
     bail!("journal stream ended {status}")
 }
+// Called only by the isolated kernel test. Feed synthetic journal records
+// through cursor deduplication, scoring, storage and the real nftables writer.
+#[cfg(test)]
+pub fn test_journal_bans() -> Result<()> {
+    let db = Db::prepare(rusqlite::Connection::open_in_memory()?)?;
+    let mut state = State {
+        policy: defense::fresh(),
+        ..State::default()
+    };
+    state.policy.asns.clear();
+    state.policy.drop_feed = false;
+    state.generation = 1;
+    firewall::apply(&mut state, &[])?;
+    db.save(&state, false, true)?;
+    let at = now();
+    let ip: IpAddr = "192.0.2.8".parse()?;
+    let record = |cursor: usize| json!({"_UID":"0","_COMM":"sshd","MESSAGE":"Failed password for invalid user example from 192.0.2.8 port 5000 ssh2", "__REALTIME_TIMESTAMP":(at*1_000_000).to_string(),"__CURSOR":cursor.to_string()});
+    for cursor in [1, 2, 3, 4, 4] {
+        process(&db, record(cursor))?;
+    }
+    assert_eq!(db.ban_counts()?, (0, 0, 0));
+    process(&db, record(5))?;
+    assert_eq!(db.ban_counts()?, (1, 1, 0));
+    if monitor::day(at) == monitor::day(now()) {
+        assert_eq!(db.today_failed()?, 5);
+    }
+    defense::configured(&mut state.policy, "pause", "")?;
+    firewall::apply(&mut state, &db.bans()?)?;
+    db.save(&state, false, true)?;
+    let entry = |port| ingress::Entry {
+        forward: false,
+        udp: false,
+        port,
+    };
+    assert_eq!(
+        ingress::explain(&state, &db.bans()?, ip, entry(22))["policy_action"],
+        "block"
+    );
+    assert_eq!(
+        ingress::explain(&state, &db.bans()?, ip, entry(443))["policy_action"],
+        "no-match"
+    );
+    assert!(firewall::timed_matches(&db.bans()?)?);
+    manual(&db, "auto", ip, None, false)?;
+    assert_eq!(db.ban_counts()?, (0, 0, 0));
+    assert!(firewall::timed_matches(&db.bans()?)?);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -15,7 +15,7 @@ pub fn load(file: &str) -> Result<(Policy, u64)> {
     ensure!(input.len() as u64 <= MAX_TOML, "TOML too large");
     parse(&input)
 }
-fn parse(input: &str) -> Result<(Policy, u64)> {
+pub(crate) fn parse(input: &str) -> Result<(Policy, u64)> {
     let mut t = toml::from_str::<toml::Table>(input)?;
     ensure!(
         t.remove("schema").and_then(|v| v.as_integer()) == Some(5),

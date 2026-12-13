@@ -183,9 +183,9 @@ impl PathPolicy {
             }
         }
         if !forward && rule.is_none_or(|r| r.entry.ssh(p)) {
-            if p.guard {
-                tests.push(Test::Guard)
-            }
+            // The guard switch controls new penalties. A pause must not
+            // silently grant access to a source that is still banned.
+            tests.push(Test::Guard);
             if p.rate {
                 tests.push(Test::Rate)
             }

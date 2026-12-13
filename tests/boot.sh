@@ -83,10 +83,10 @@ accel=(-accel tcg -cpu max)
 if [[ $arch == "$(uname -m)" && -r /dev/kvm && -w /dev/kvm ]];then
   accel=(-accel kvm -cpu host)
 elif [[ $arch == aarch64 ]];then
-  # Use TCG when the host cannot accelerate this guest. One emulated
-  # core avoids SMP contention. Leave the 120 s policy deadline untouched.
+  # Two TCG threads keep cloud-init and systemd device discovery responsive.
+  # Leave the 120 s policy deadline untouched.
   accel=(-accel tcg -cpu cortex-a72)
-  cpus=1 ram=2048
+  cpus=2 ram=2048
   boot_timeout=1200 connect_timeout=45
 fi
 if [[ ${VPS_LARGE:-0} == 1 ]]; then ram=3072; fi
@@ -170,6 +170,8 @@ else
   v confirm "$(cat code)"
 fi
 v health
+v defense | grep '"journal_active":true' | grep '"guard":true' | grep '"rate":true' | grep '"slow":"block"' | grep '"permanent_after":5'
+echo "PASS recommended SSH defense with live journal service"
 pid=$(sudo systemctl show -p MainPID vps-security-journal.service)
 bash installer --mode docker --observe >repeat
 grep -q 'scope docker' repeat
@@ -240,7 +242,13 @@ v(){ sudo --preserve-env=SSH_CONNECTION /usr/local/sbin/vps-security --json "$@"
 sudo systemctl show -p Result -p ExecMainStatus -p ExecMainStartTimestamp vps-security-boot.service
 test "$(sudo systemctl show -p Result --value vps-security-boot.service)" = success
 v status | grep 'rolled_back' | grep '"pending_until":null'
-v health
+if ! v health; then
+  date +%s
+  v bans
+  sudo nft list set inet vps_guard5 manual4
+  sudo journalctl -b -u vps-security-boot -u vps-security-monitor -u systemd-timesyncd --no-pager | tail -25
+  exit 1
+fi
 v bans | grep '192.0.2.88'
 v check 192.0.2.77 --port 22 | grep '"reason":"service-block"'
 v check 192.0.2.77 --port 443 | grep '"decision":"no-match"'

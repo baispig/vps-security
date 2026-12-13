@@ -164,6 +164,7 @@ mod kernel_tests {
             guard::change(&db, &Ban { until: 0, ..ban })?;
             assert!(firewall::timed_matches(&db.bans()?)?);
         }
+        guard::test_journal_bans()?;
         firewall::remove()?;
         Ok(())
     }
@@ -218,6 +219,9 @@ enum Action {
         observe: bool,
         #[arg(long)]
         heal: bool,
+        #[arg(long)]
+        /// 不自动封禁 SSH 来源，保留限速
+        no_auto_ban: bool,
         #[arg(long)]
         /// 强制开启 120 秒确认与回滚
         safe: bool,
@@ -425,7 +429,7 @@ enum Action {
         #[arg(long, requires = "commit")]
         digest: Option<String>,
     },
-    /// 检测场景与封禁期限 / Behavior and escalation
+    /// SSH 自动防御 / recommended | limited | pause | resume | fast | slow | custom
     Defense {
         key: Option<String>,
         value: Option<String>,
@@ -673,10 +677,12 @@ fn summary(db: &Db) -> Result<Value> {
     } else {
         "unchecked"
     };
+    let (active_entries, auto_bans, permanent_auto) = db.ban_counts()?;
     let mut view = json!({"configured":true,"firewall":firewall,"sampled_at":now(),"boot_id":policy::boot()?,
     "confirmation_code":pending.as_ref().map(|p|&p.confirmation),"pending_until":pending.as_ref().map(|p|p.deadline),"confirmed_generation":db.generation()?,"ssh_move":pending.as_ref().and_then(|p|p.ssh_move.as_ref()),
     "generation":h.generation,"mode":s.mode,"profile":s.profile,"guard":s.guard,"rate":s.rate,"harden":s.harden,"heal":s.heal,"ssh":s.ssh_port,
-    "active_entries":db.count_bans()?,"drops_since_reload":drops,"observed_since_reload":obs,
+    "ssh_defense":defense::mode(s),"today_failed_utc":db.today_failed()?,
+    "auto_bans":auto_bans,"permanent_auto":permanent_auto,"active_entries":active_entries,"drops_since_reload":drops,"observed_since_reload":obs,
     "feed_count":h.feeds,"stale_count":h.stale,"telegram":Path::new(TOKEN).exists(),"last_deep_check":last,"verification":verification,
     "ports":s.ports,"entry_count":s.services.len(),"entry_counters":counts,"sources":s.sources(),"retry":feeds::soonest(db)?,"source_errors":feeds::retries(db)?,
     "next_refresh":db.get::<i64>("next-refresh")?,
@@ -785,6 +791,7 @@ fn execute(db: &Db, act: Action, language: &str) -> Result<Value> {
             offline,
             observe,
             heal,
+            no_auto_ban,
             safe,
             ssh_port,
         } => {
@@ -798,11 +805,9 @@ fn execute(db: &Db, act: Action, language: &str) -> Result<Value> {
                 observe,
                 heal,
                 language: language.into(),
-                ..Policy::default()
+                guard: !no_auto_ban,
+                ..defense::fresh()
             };
-            if heal {
-                p.profile = "custom".into();
-            }
             if p.mode != "host" {
                 p.ports = vec![80, 443];
             }
@@ -1122,11 +1127,22 @@ fn execute(db: &Db, act: Action, language: &str) -> Result<Value> {
             commit,
             digest,
         } => {
+            let Some(key) = key else {
+                let pending = db.get::<policy::Pending>("pending")?;
+                let p = if let Some(change) = &pending {
+                    change.next.policy.without_lists()
+                } else {
+                    db.head()?.policy
+                };
+                let (_, auto, permanent) = db.ban_counts()?;
+                return Ok(json!({"defense":p.defense,"guard":p.guard,"rate":p.rate,
+                "ssh":p.ssh_port,"ssh_defense":defense::mode(&p),"global_observe":p.observe,
+                "ssh_observe":defense::observed(&p),"journal_active":defense::journal_active(),
+                "pending_defense":pending.is_some(),"today_failed_utc":db.today_failed()?,
+                "auto_bans":auto,"permanent_auto":permanent,"ipv6_prefix":p.ipv6_prefix}));
+            };
             let old = db.state()?;
             let mut p = old.policy.clone();
-            let Some(key) = key else {
-                return Ok(json!({"defense":p.defense,"guard":p.guard}));
-            };
             defense::configured(&mut p, &key, value.as_deref().unwrap_or(""))?;
             edit_policy(db, old, p, commit, false, digest)
         }
@@ -1261,7 +1277,7 @@ fn entry() -> Result<()> {
         return feeds::worker(&source);
     }
     if matches!(act, Action::Template) {
-        println!("{}", config::export(&Policy::default(), 0)?);
+        println!("{}", config::export(&defense::fresh(), 0)?);
         return Ok(());
     }
     if unsafe { libc::geteuid() } != 0 {

@@ -5,14 +5,14 @@ set -euo pipefail
 umask 077
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 repo=baispig/vps-security
-tag=v5.0.0
+tag=v5.1.0
 commit=UNSET
 proof=UNSET
 sha_x86_64=UNSET
 sha_aarch64=UNSET
 bin=/usr/local/sbin/vps-security
 tmp='' stage='' prefix='' mode=host port='' binary=''
-observe=0 offline=0 heal=0 check=0 mode_set=0
+observe=0 offline=0 heal=0 no_auto_ban=0 check=0 mode_set=0
 
 usage() {
   cat <<'HELP'
@@ -22,6 +22,7 @@ VPS Security 安装助手
   --observe                 只统计命中，暂不拦截
   --mode host|docker|podman|auto  容器模式额外保护 TCP DNAT 80 / 443
   --ssh-port 2222           指定服务器实际 SSH 端口，默认从 SSH 连接读取
+  --no-auto-ban             暂停 SSH 自动封禁，保留限速，适合共享登录出口
   --offline                 初始化不取在线名单，单独使用时仍需下载程序
   --binary 文件路径         用本地正式二进制安装，同样强制校验 SHA-256
   --heal                    允许监控在满足条件时恢复丢失的表
@@ -192,6 +193,7 @@ main() {
       --help|-h) usage; return ;;
       --check) check=1 ;;
       --observe) observe=1 ;;
+      --no-auto-ban) no_auto_ban=1 ;;
       --offline) offline=1 ;;
       --heal) heal=1 ;;
       --binary)
@@ -246,6 +248,7 @@ main() {
         *'"firewall":"enforce"'*) echo '当前规则已核验，处于拦截模式。' ;;
         *) die "防火墙状态异常。请先运行 ${prefix}$bin health。" ;;
       esac
+      if [[ $state == *'"guard":false'* ]]; then echo '已有 SSH 自动封禁未开启，可在菜单 10 选择推荐设置。'; fi
       printf '管理菜单  %s%s menu\n健康检查  %s%s health\n' "$prefix" "$bin" "$prefix" "$bin"
       return
     fi
@@ -264,6 +267,15 @@ main() {
   if (( observe )); then echo '即将启用观察模式，不会拦截流量。'
   else echo '即将启用入站拦截。请保留 SSH 窗口，未确认会自动回滚。'; fi
   if (( observe )); then args+=(--observe); fi
+  if (( no_auto_ban )); then
+    args+=(--no-auto-ban)
+    echo 'SSH 自动封禁已暂停，保留限速。以后可在菜单 10 开启。'
+  elif (( observe )); then
+    echo 'SSH 仅观察，暂不封禁。菜单 10 查看规则，菜单 20 切换全局模式。'
+  else
+    echo 'SSH 限速和自动封禁将在确认后启用。10 分钟失败 5 次或 24 小时失败 12 次即触发。'
+    echo '90 天内第 5 次处罚起永久封禁单 IP。共享出口建议先核对管理地址，菜单 10 可调整。'
+  fi
   if (( heal )); then args+=(--heal); fi
   if [[ -n $port ]]; then args+=(--ssh-port "$port"); fi
   if [[ $mode == docker || $mode == podman ]]; then echo '容器转发默认只覆盖 TCP DNAT 80、443。'; fi

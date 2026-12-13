@@ -38,7 +38,7 @@ attempt(){
   if bash "$script" "$@" >"$sandbox/trace" 2>&1;then echo "unexpected success $fault"; exit 1;fi
 }
 bash "$script" --help >/dev/null
-bash "$script" --check >/dev/null
+bash "$script" --check --no-auto-ban >/dev/null
 test ! -e "$sandbox/elevated"
 test ! -e "$sandbox/seen"
 for fault in transport hash; do

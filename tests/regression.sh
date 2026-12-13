@@ -75,6 +75,18 @@ v health
 v status |grep '"verification":"verified"'
 python3 "$suite/menu.py"
 # v5. Test the actual commands, including rejected actions and read-only exports.
+v defense limited --commit
+v defense | grep '"permanent_after":null' | grep '"slow":"block"'
+v observe on --commit
+v defense recommended --commit
+v status | grep '"ssh_defense":"observe"' | grep '"firewall":"observe"'
+v observe off --commit
+v defense pause --commit
+v defense | grep '"guard":false' | grep '"rate":true'
+v defense resume --commit
+v defense | grep '"guard":true' | grep '"permanent_after":5'
+v defense recommended --commit
+v status | grep '"ssh_defense":"enabled"' | grep '"permanent_auto":0'
 reject v defense distributed block
 v defense strict --commit
 v defense |grep '"permanent_after":5'

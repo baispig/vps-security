@@ -49,6 +49,9 @@ impl View {
         };
         // A failed fast status read must not hide the recovery controls.
         let mut data = data;
+        if data["configured"] == true {
+            data["journal_active"] = json!(defense::journal_active());
+        }
         if !fallback.is_empty()
             && let Ok(Some(p)) = db.get::<policy::Pending>("pending")
         {
@@ -215,7 +218,15 @@ impl Console<'_> {
             };
             let ssh = &v["ssh"];
             let feeds = &v["feed_count"];
-            let timed = &v["active_entries"];
+            let failed = &v["today_failed_utc"];
+            let automatic = &v["auto_bans"];
+            let permanent = &v["permanent_auto"];
+            let guard = ui::defense_label(v, en);
+            let journal = if v["journal_active"] == true {
+                self.tr("运行", "on")
+            } else {
+                self.tr("异常", "off")
+            };
             let drops = &v["drops_since_reload"];
             let logs = &v["observed_since_reload"];
             if compact {
@@ -227,14 +238,14 @@ impl Console<'_> {
                     v["generation"]
                 ));
                 lines.push(if en {
-                    format!("Feeds {feeds}   Issues {fails}   Timed {timed}")
+                    format!("Auto {guard} · Listener {journal}")
                 } else {
-                    format!("来源 {feeds}  异常 {fails}  限时 {timed}  深检 {age}")
+                    format!("自动封禁 {guard} · 日志 {journal}")
                 });
                 lines.push(if en {
-                    format!("Drops {drops}   Observed {logs}")
+                    format!("Fail UTC {failed} · Auto {automatic} · Perm {permanent}")
                 } else {
-                    format!("重载后丢包 {drops}  观察 {logs}")
+                    format!("今日失败UTC {failed} 自动 {automatic} 永久 {permanent}")
                 });
             } else {
                 let services = if view.services.is_empty() {
@@ -251,28 +262,14 @@ impl Console<'_> {
                     self.tr("上次深检", "Last check")
                 ));
                 lines.push(if en {
-                    format!(
-                        "SSH guard {}   Rate {}   Harden {}   Heal {}   Alerts {}",
-                        flag("guard"),
-                        flag("rate"),
-                        flag("harden"),
-                        flag("heal"),
-                        flag("telegram")
-                    )
+                    format!("Auto-ban {guard} · Journal {journal} · Rate {} · Harden {} · Heal {} · Notify {}",flag("rate"),flag("harden"),flag("heal"),flag("telegram"))
                 } else {
-                    format!(
-                        "SSH 守卫 {}   限速 {}   加固 {}   自愈 {}   通知 {}   限时条目 {timed}",
-                        flag("guard"),
-                        flag("rate"),
-                        flag("harden"),
-                        flag("heal"),
-                        flag("telegram")
-                    )
+                    format!("自动封禁 {guard}  日志监听 {journal}  限速 {}  加固 {}  自愈 {}  通知 {}",flag("rate"),flag("harden"),flag("heal"),flag("telegram"))
                 });
                 lines.push(if en {
-                    format!("Feeds {feeds}   Issues {fails}   Timed {timed}   Services {services}")
+                    format!("Fail today UTC {failed} · Auto {automatic} incl. {permanent} permanent · Feeds {feeds} err {fails} · {services}")
                 } else {
-                    format!("名单来源 {feeds}   异常 {fails}   检测到的服务 {services}")
+                    format!("今日失败(UTC) {failed}  自动封禁 {automatic} (永久 {permanent})  来源 {feeds} 异常 {fails}  {services}")
                 });
                 lines.push(if en {
                     format!("Since reload   Drops {drops}   Observed {logs}   Daily {trend}")
@@ -324,6 +321,24 @@ impl Console<'_> {
                 )
             }
             .into()
+        } else if v["journal_active"] == false && v["guard"] == true {
+            self.tr(
+                "SSH 日志监听异常 · 01 检查服务",
+                "SSH journal inactive · 01 Health",
+            )
+            .into()
+        } else if v["firewall"] == "observe" {
+            self.tr(
+                "全局仅观察 · 20 查看拦截开关",
+                "Observe only · 20 Review mode",
+            )
+            .into()
+        } else if v["ssh_defense"] == "observe" {
+            self.tr(
+                "SSH 入口仅观察 · 17 查看端口规则",
+                "SSH observe only · 17 Port rules",
+            )
+            .into()
         } else if let Some(t) = v["retry"]["due"].as_i64() {
             format!(
                 "{}  {}s  ·  21 {}",
@@ -339,9 +354,6 @@ impl Console<'_> {
             )
         } else if v["feed_count"] == 0 {
             self.tr("离线策略 · 24 启用默认来源", "Offline · 24 Enable feeds")
-                .into()
-        } else if v["firewall"] == "observe" {
-            self.tr("仅记录命中 · 20 切换为拦截", "Observe only · 20 Enforce")
                 .into()
         } else if v["mode"] == "host" && detect_mode("auto") != "host" {
             self.tr("容器转发未覆盖 · 18 查看范围", "18 Check forwarded ports")

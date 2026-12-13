@@ -247,7 +247,10 @@ pub fn score(db: &Db) -> Result<Value> {
         }),
     );
     if let Ok(h) = db.head() {
-        checks.insert("ssh_guard", Some(h.policy.guard));
+        checks.insert(
+            "ssh_guard",
+            Some(defense::mode(&h.policy) == "enabled" && defense::journal_active()),
+        );
         checks.insert("ssh_rate_limit", Some(h.policy.rate));
     }
     checks.insert("integrity_baseline", Some(db.has("baseline")?));

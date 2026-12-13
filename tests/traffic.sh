@@ -105,7 +105,7 @@ done
 v profile light --commit
 v export >"$tmp/rules.toml"
 sed -i 's/^profile = .*/profile = "custom"/' "$tmp/rules.toml"
-printf '\nrate=false\nguard=true\nheal=false\n' >>"$tmp/rules.toml"
+sed -i '1i rate=false\nguard=true\nheal=false' "$tmp/rules.toml"
 digest=$(v plan "$tmp/rules.toml" |sed -n 's/.*"policy_digest":"\([a-f0-9]*\)".*/\1/p')
 v apply "$tmp/rules.toml" --commit --digest "$digest"
 mkfifo "$tmp/stream"

@@ -17,7 +17,10 @@ esac
 v(){ /bin/vps-security --json "$@"; }
 v --version
 nft add table inet other_application
-v init --mode docker --offline
+v init --mode docker --offline --no-auto-ban
+v status | grep '"guard":false' | grep '"rate":true' | grep '"ssh_defense":"paused"'
+v defense resume --commit
+v status | grep '"ssh_defense":"enabled"'
 v health | grep '"ok":true'
 v list block add 192.0.2.0/24
 v list allow add 192.0.2.2
