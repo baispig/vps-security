@@ -20,6 +20,12 @@ ssh -o ControlMaster=no -o ControlPath=none user@host
 2. 首装缺少必要来源时可以后台预取。即使预取成功，也需要重跑原安装命令并确认。若主动使用了离线模式，从菜单 18 预览启用默认来源。
 3. 运行中部分来源失败时用 `sudo vps-security health` 查看来源和缓存年龄。DROP 同一地址族至少间隔一小时。全部失败时保留已加载的规则。覆盖变化需要[单独检查候选](policy.md)。
 
+## 更换端口后无法建立新连接
+
+保留原 SSH 会话并运行 `sudo vps-security cancel`。若会话丢失，可从主机控制台查看 `sudo vps-security status` 和 `sudo journalctl -u vps-security-recovery.service -n 30`。检查 `sudo sshd -t`、`sudo sshd -T` 和 `sudo ss -lntp`，区分配置声明与实际监听。使用 `ssh.socket` 时还要检查 `systemctl status ssh.socket`。
+
+主机已经监听但外部连不上时，核对云安全组、主机其他防火墙、NAT 和客户端使用的目标端口。若程序报告配置被外部修改，请保留控制台，核对 `/etc/ssh/sshd_config.d/00-vps-security-port.conf` 和其他自定义片段，勿盲目删除。详见[更换 SSH 端口](operations.md#更换-ssh-端口)。
+
 ## SSH 来源被误封
 
 从仍可使用的管理会话或云主机控制台运行 `sudo vps-security menu`，选择 `08` 并输入被封的来源 IP。先核对封禁类型和范围，再解除对应规则，无需等待到期。若是入口级或全局永久黑名单，预览后按提示完成确认。`09` 的临时信任仅跳过 SSH 自动封禁。

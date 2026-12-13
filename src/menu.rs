@@ -99,9 +99,9 @@ const GROUPS: [Group; 6] = [
             ),
             Item(
                 Trust,
-                "SSH 临时信任",
-                "SSH trust",
-                "例外 免封 取消信任 撤销 trust",
+                "SSH 端口与信任",
+                "SSH port / trust",
+                "更换端口 修改端口 sshd 临时信任 例外 免封 取消信任 撤销 trust port",
             ),
             Item(
                 Lists,

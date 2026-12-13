@@ -13,7 +13,7 @@ import time
 assert os.geteuid() == 0 and os.environ.get("SSH_CONNECTION")
 assert Path("/var/lib/cloud/data/instance-id").read_text().strip() == "vps-security-400"
 operation = sys.argv[1]
-assert operation in {"reject", "confirm", "cancel"}
+assert operation in {"reject", "confirm", "cancel", "move"}
 
 
 def own_tty():
@@ -37,16 +37,30 @@ p = subprocess.Popen(["/usr/local/sbin/vps-security", "menu"], preexec_fn=own_tt
                      stdin=slave, stdout=slave, stderr=slave)
 try:
     first = expect("选择 > ")
-    assert "待确认" in first and "X 撤销" in first
-    os.write(master, b"x\r" if operation == "cancel" else b"c\r")
-    if operation != "reject":
-        expect("[y/N] > ")
+    if operation == "move":
+        os.write(master, b"09\r")
+        expect("SSH 操作 > ")
+        os.write(master, b"1\r")
+        expect("新 SSH 端口 > ")
+        os.write(master, b"22\r")
+        assert "65535" in expect("新 SSH 端口 > ")
+        os.write(master, b"22442\r")
+        assert "ssh -p 22442" in expect("[y/N] > ")
         os.write(master, b"y\r")
-    result = expect("回车返回首页 > ")
-    if operation == "reject":
-        assert "本窗口不能确认" in result
-    os.write(master, b"\r")
-    expect("选择 > ")
+        assert "新端口" in expect("回车返回首页 > ")
+        os.write(master, b"\r")
+        assert "从新端口 22442 确认" in expect("选择 > ")
+    else:
+        assert ("待确认" in first or "从新端口" in first) and "X 撤销" in first
+        os.write(master, b"x\r" if operation == "cancel" else b"c\r")
+        if operation != "reject":
+            expect("[y/N] > ")
+            os.write(master, b"y\r")
+        result = expect("回车返回首页 > ")
+        if operation == "reject":
+            assert "本窗口不能确认" in result
+        os.write(master, b"\r")
+        expect("选择 > ")
     os.write(master, b"0\r")
     assert p.wait(timeout=10) == 0
     print("PASS menu SSH", operation)

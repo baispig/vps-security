@@ -40,7 +40,7 @@ fn units() -> Vec<(String, String)> {
             ""
         };
         let writable = if matches!(name, "recovery" | "boot") {
-            " /etc/sysctl.d"
+            " /etc/sysctl.d -/etc/ssh/sshd_config.d"
         } else {
             ""
         };

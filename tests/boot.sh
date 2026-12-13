@@ -21,7 +21,7 @@ cleanup(){
     guest 'sudo journalctl -b -u vps-security-boot.service -u nftables.service -u firewalld.service --no-pager |tail -40; sudo systemctl --failed --no-pager; sudo nft list tables' || true
   fi
   if [[ -n ${vm:-} ]]; then kill "$vm" 2>/dev/null || true;wait "$vm" || true;fi
-  rm -f -- key key.pub hosts hosts.old user-data meta-data port sums root.img seed.img console.log base.img
+  rm -f -- key key.pub hosts hosts.old user-data meta-data port port2 sums root.img seed.img console.log base.img
   rmdir "$lab"
 }
 trap cleanup EXIT
@@ -67,15 +67,19 @@ import socket
 s=socket.socket()
 s.bind(('127.0.0.1',0))
 print(s.getsockname()[1])
+extra=socket.socket()
+extra.bind(('127.0.0.1',0))
+with open('port2','w') as f:
+    print(extra.getsockname()[1],file=f)
 PY
 
-guest(){ ssh -F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$lab/hosts" -o ConnectTimeout=4 -o ServerAliveInterval=4 -o ServerAliveCountMax=2 -o LogLevel=ERROR -i "$lab/key" -p "$(cat "$lab/port")" lab@127.0.0.1 "$@"; }
+guest(){ ssh -F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$lab/hosts" -o ConnectTimeout=4 -o ServerAliveInterval=4 -o ServerAliveCountMax=2 -o LogLevel=ERROR -i "$lab/key" -p "$(cat "$lab/${listener:-port}")" lab@127.0.0.1 "$@"; }
 accel=(-accel tcg -cpu max)
 if [[ -r /dev/kvm && -w /dev/kvm ]];then accel=(-accel kvm -cpu host);fi
 cpus=2 ram=1024
 if [[ ${VPS_SMALL:-0} == 1 ]]; then cpus=1 ram=512; fi
 "qemu-system-$arch" "${accel[@]}" "${machine[@]}" -smp "$cpus" -m "$ram" -display none -monitor none \
-  -serial file:console.log -nic "user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:$(cat port)-:22" \
+  -serial file:console.log -nic "user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:$(cat port)-:22,hostfwd=tcp:127.0.0.1:$(cat port2)-:22442" \
   -drive file=root.img,format=qcow2,if=virtio -drive file=seed.img,format=raw,if=virtio,readonly=on &
 vm=$!
 wait_boot(){
@@ -211,6 +215,101 @@ echo "PASS permanent SSH-only block survived guest reboot"
 sudo systemctl start vps-security-monitor
 /usr/local/sbin/vps-security --json status | grep '"expired":false'
 GUEST
+if [[ $distro == opensuse ]];then
+  guest 'bash -se' <<'GUEST'
+set -euo pipefail
+if [[ -f /sys/fs/selinux/enforce ]] && [[ $(cat /sys/fs/selinux/enforce) == 1 ]];then
+  if sudo --preserve-env=SSH_CONNECTION /usr/local/sbin/vps-security ssh-port 22442 >preflight 2>&1;then exit 1;fi
+  grep SELinux preflight
+  sudo test ! -e /etc/ssh/sshd_config.d/00-vps-security-port.conf
+  sudo zypper -n install --no-recommends policycoreutils-python-utils
+  sudo semanage port -a -t ssh_port_t -p tcp 22442
+  test "$(cat /sys/fs/selinux/enforce)" = 1
+  echo "PASS SELinux preflight protects SSH before the guest grants the new port"
+fi
+GUEST
+fi
+if [[ $distro == ubuntu || $distro == debian || $distro == opensuse ]];then
+  ssh_move(){
+    guest "bash -se -- $1" <<'GUEST'
+set -euo pipefail
+v(){ sudo --preserve-env=SSH_CONNECTION /usr/local/sbin/vps-security --json "$@"; }
+digest=$(v ssh-port "$1" | sed -nE 's/.*"policy_digest":"([0-9a-f]{64})".*/\1/p')
+[[ -n "$digest" ]]
+if v ssh-port "$1" --commit --digest stale;then exit 1;fi
+v ssh-port "$1" --commit --digest "$digest" | grep '"pending":true' | sed -nE 's/.*"confirmation_code":"([0-9a-f]{12})".*/\1/p' >move-code
+test -s move-code
+GUEST
+  }
+  verify_port(){
+    guest "sudo --preserve-env=SSH_CONNECTION /usr/local/sbin/vps-security --json status" |grep -q "\"ssh\":$1,"
+    guest "sudo --preserve-env=SSH_CONNECTION /usr/local/sbin/vps-security --json health" |grep -q '"ok":true'
+    guest "sudo --preserve-env=SSH_CONNECTION /usr/local/sbin/vps-security --json check 192.0.2.77 --port $1" |grep -q '"reason":"service-block"'
+  }
+  if [[ $distro == ubuntu ]];then
+    guest 'sudo --preserve-env=SSH_CONNECTION python3 -' <<'PY'
+import socket,subprocess
+from pathlib import Path
+dropin=Path("/etc/ssh/sshd_config.d/00-vps-security-port.conf")
+assert Path("/var/lib/cloud/data/instance-id").read_text().strip()=="vps-security-400"
+with socket.socket() as server:
+    server.bind(("127.0.0.1",22442))
+    server.listen()
+    check=subprocess.run(["/usr/local/sbin/vps-security","ssh-port","22442"],capture_output=True)
+    assert check.returncode and "占用" in check.stderr.decode()
+assert not dropin.exists()
+print("PASS occupied port rejected before writing SSH configuration")
+PY
+  fi
+  # Read the confirmation code inside the disposable guest.
+  # shellcheck disable=SC2016
+  confirm_move(){ guest 'sudo --preserve-env=SSH_CONNECTION /usr/local/sbin/vps-security confirm "$(cat move-code)"'; }
+  ssh_move 22442
+  for tcp in 22 22442;do
+    guest "sudo /usr/local/sbin/vps-security --json check 192.0.2.77 --port $tcp" | grep '"reason":"service-block"' |grep -q '"verified":true'
+  done
+  if confirm_move;then exit 1;fi
+  listener=port2 guest true
+  guest 'sudo /usr/local/sbin/vps-security cancel'
+  verify_port 22
+  if listener=port2 guest true 2>/dev/null;then exit 1;fi
+  echo "PASS dual listeners, reject old-port confirmation and restore on cancel"
+  if [[ $distro == ubuntu ]];then
+    guest 'sudo --preserve-env=SSH_CONNECTION python3 menu_ssh.py move'
+    listener=port2 guest 'sudo --preserve-env=SSH_CONNECTION python3 menu_ssh.py confirm'
+  else
+    ssh_move 22442
+    listener=port2 confirm_move
+  fi
+  listener=port2 verify_port 22442
+  if guest true 2>/dev/null;then exit 1;fi
+  listener=port2 ssh_move 22
+  confirm_move
+  verify_port 22
+  guest 'sudo test ! -e /etc/ssh/sshd_config.d/00-vps-security-port.conf'
+  echo "PASS verified SSH port migration, persistent entry moved, restored 22"
+  if [[ $ram == 512 ]];then
+    ssh_move 22442
+    guest 'sudo systemctl reboot --no-block' || [[ $? == 255 ]]
+    wait_boot "$id"
+    verify_port 22
+    if listener=port2 guest true 2>/dev/null;then exit 1;fi
+    echo "PASS guest reboot during SSH change rolls back the extra port"
+    ssh_move 22442
+    guest 'bash -se' <<'GUEST'
+set -euo pipefail
+for _ in {1..49};do
+  if sudo /usr/local/sbin/vps-security --json status |grep -q '"pending_until":null';then exit 0;fi
+  sleep 3
+done
+sudo journalctl -b -u vps-security-recovery.service -n 20 --no-pager
+exit 1
+GUEST
+    verify_port 22
+    if listener=port2 guest true 2>/dev/null;then exit 1;fi
+    echo "PASS recovery service restores the original SSH port after 120s"
+  fi
+fi
 if [[ -n ${VPS_RUNTIME:-} ]]; then
   case "$VPS_RUNTIME" in docker|podman) ;; *) exit 2;; esac
   guest "bash -se -- $VPS_RUNTIME" <"$runtime_script"

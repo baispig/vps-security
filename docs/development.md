@@ -25,6 +25,13 @@ wsl.exe -d Ubuntu-24.04 -- bash scripts/wsl-dev.sh cargo run --release --locked 
 
 **编辑和提交仍在原目录完成。** 副本中的修改不会写回，下一次同步会覆盖。检查格式用 `cargo fmt --all --check`。此入口用于本地开发，VPS 安装仍按[安装指南](install.md)操作。
 
+## SSH 端口切换的设计依据
+
+- [OpenSSH 的 Port 指令](https://man.openbsd.org/sshd_config#Port)支持多端口监听。切换期间把同一套管理地址豁免、限速、自动封禁和入口规则应用到两个端口。
+- 参考 [DevSec SSH Hardening 的配置校验](https://github.com/dev-sec/ansible-collection-hardening/blob/master/roles/ssh_hardening/tasks/hardening.yml)，用 `sshd -t` 和 `sshd -T` 验证配置。检查实际监听时，还要把内核套接字与主进程持有的文件描述符对应起来。
+- [Ubuntu 的 socket 激活说明](https://discourse.ubuntu.com/t/sshd-now-uses-socket-based-activation-ubuntu-22-10-and-later/30189)解释了 `ssh.socket` 接管端口的情况。普通服务走重载，套接字模式重新生成并加载单元配置。确认时核验连接创建时间和服务器端口。
+- [Fail2Ban 的封禁时间配置](https://github.com/fail2ban/fail2ban/blob/master/config/jail.conf)把递增和上限分开。这里的 30 天是自动封禁和手动临时封禁的产品设置。永久黑名单单独保存在策略中，无需续期。
+
 ## 在隔离 Linux 上验收
 
 仅在可丢弃的测试机中运行。宿主机需 Rust、musl 工具链、Python 3、ShellCheck、nftables、iproute2、util-linux、netcat-openbsd 与 GNU time。流量测试会检查私有网络和挂载命名空间。安装器模拟测试以普通用户运行，需要 systemd，目标路径须未安装程序。
@@ -60,6 +67,8 @@ VPS_SMALL=1 bash tests/boot.sh "$app" ubuntu
 VPS_RUNTIME=docker bash tests/boot.sh "$app" ubuntu
 VPS_RUNTIME=podman bash tests/boot.sh "$app" ubuntu
 ```
+
+Ubuntu、Debian 和 openSUSE 的整机测试还从两个转发端口验证 SSH 切换、错误端口确认拒绝、取消和切回 22。openSUSE 客机在 SELinux 强制模式下先验证未授权端口会被拒绝，再由测试环境单独授予目标端口 SSH 标签。Ubuntu 用真实终端操作菜单 09，低配客机额外验证切换中重启和无人确认超时。
 
 客机验证初装、无效证明拒绝、文件冲突、重复运行、独立 SSH 确认、撤销、恢复进程重启后等待满 120 秒、未确认重启、限时名单、状态快照及卸载清理。开发构建没有发行签名，负例通过后只在客机内的安装器副本中替换验签调用。正式安装器没有跳过验签选项。1 核 512 MiB 客机还会实际加载含 10 万条手工记录的待确认策略，在确认倒计时中重启恢复进程，然后验证超时撤销。运行时场景额外安装 Docker 或 Podman，从发行版静态 BusyBox 创建临时镜像，用独立网络客户端测试两个发布端口。
 

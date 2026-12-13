@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Pending {
     pub next: State,
+    pub ssh_move: Option<ssh_port::Move>,
     pub deadline: i64,
     pub tick: u64,
     pub remote: bool,
@@ -191,7 +192,20 @@ pub fn preview(old: Option<&State>, candidate: &State) -> Result<Value> {
         json!({"base_generation":old.map_or(0,|s|s.generation),"policy_digest":candidate.digest(old.map_or(0,|s|s.generation))?,"changes":changed,"sources":new.sources(),"remote_confirmation":(peer().is_some()||session().is_some()) && (needs_probe(old,new)||old.is_none_or(|s|s.feeds!=candidate.feeds)||!candidate.stale.is_empty()),"apply":false}),
     )
 }
-pub fn stage(db: &Db, mut next: State, base: u64, background: bool, safe: bool) -> Result<Value> {
+pub fn stage(db: &Db, next: State, base: u64, background: bool, safe: bool) -> Result<Value> {
+    stage_inner(db, next, base, background, safe, None)
+}
+pub fn stage_ssh(db: &Db, next: State, base: u64, plan: ssh_port::Move) -> Result<Value> {
+    stage_inner(db, next, base, false, true, Some(plan))
+}
+fn stage_inner(
+    db: &Db,
+    mut next: State,
+    base: u64,
+    background: bool,
+    safe: bool,
+    ssh_move: Option<ssh_port::Move>,
+) -> Result<Value> {
     next.valid()?;
     let _write = db::lock()?;
     ready(db)?;
@@ -219,6 +233,7 @@ pub fn stage(db: &Db, mut next: State, base: u64, background: bool, safe: bool) 
         }
     }
     let live = firewall::exists()?;
+    ensure!(ssh_move.is_none() || live, "check health before moving SSH");
     let point = old
         .as_ref()
         .filter(|_| live)
@@ -255,7 +270,7 @@ pub fn stage(db: &Db, mut next: State, base: u64, background: bool, safe: bool) 
             &db.bans()?,
             ip,
             ingress::Entry {
-                port,
+                port: ssh_move.as_ref().map_or(port, |m| m.to),
                 forward: false,
                 udp: false,
             },
@@ -280,6 +295,7 @@ pub fn stage(db: &Db, mut next: State, base: u64, background: bool, safe: bool) 
     }
     next.generation = base + 1;
     let mut pending = Pending {
+        ssh_move,
         digest: next.digest(base)?,
         confirmation: fs::read_to_string("/proc/sys/kernel/random/uuid")?
             .chars()
@@ -306,7 +322,14 @@ pub fn stage(db: &Db, mut next: State, base: u64, background: bool, safe: bool) 
         } else if incremental {
             firewall::patch(old.as_ref().context("missing base")?, &mut pending.next)?;
         } else {
-            firewall::apply(&mut pending.next, &db.bans()?)?;
+            firewall::apply_ports(
+                &mut pending.next,
+                &db.bans()?,
+                pending.ssh_move.as_ref().map(|m| m.from),
+            )?;
+            if let Some(plan) = &pending.ssh_move {
+                plan.stage()?;
+            }
         }
         if !incremental {
             db.set("counters", &(0i64, 0i64))?;
@@ -327,7 +350,7 @@ pub fn stage(db: &Db, mut next: State, base: u64, background: bool, safe: bool) 
         return Err(e);
     }
     Ok(
-        json!({"confirmation_code":if wait{Some(&pending.confirmation)}else{None},"policy_digest":pending.digest,"generation":pending.next.generation,"pending":wait,"until":if wait{Some(pending.deadline)}else{None},
+        json!({"ssh_move":pending.ssh_move,"confirmation_code":if wait{Some(&pending.confirmation)}else{None},"policy_digest":pending.digest,"generation":pending.next.generation,"pending":wait,"until":if wait{Some(pending.deadline)}else{None},
  "cached_sources":pending.next.stale,"next":if wait{"Open a NEW SSH connection, run vps-security confirm <confirmation_code> within 120s / 请新开 SSH 连接并确认"}else{"committed"}}),
     )
 }
@@ -363,6 +386,10 @@ fn commit(db: &Db, p: &Pending, acknowledged: bool) -> Result<()> {
     Ok(())
 }
 fn undo(db: &Db, p: &Pending) -> Result<()> {
+    if let Some(plan) = &p.ssh_move {
+        plan.undo(p.boot != boot()?)
+            .context("SSH port rollback incomplete")?;
+    }
     if let Some((before, next)) = db.get::<(host::Baseline, host::Baseline)>("sysctl-intent")? {
         host::transition(&next, &before).context("manual recovery needed: sysctl rollback")?;
     }
@@ -400,7 +427,7 @@ pub fn finish(db: &Db, action: &str, code: Option<&str>) -> Result<Value> {
         return Ok(Value::Null);
     }
     let _write = db::lock()?;
-    if let Some(p) = db.get::<Pending>("pending")? {
+    if let Some(mut p) = db.get::<Pending>("pending")? {
         // A menu can remain on the review page while another session
         // finishes this candidate. Never undo its successor by accident.
         if action == "cancel"
@@ -428,7 +455,22 @@ pub fn finish(db: &Db, action: &str, code: Option<&str>) -> Result<Value> {
                     "use a fresh SSH transport created AFTER the change"
                 );
             }
-            if let Err(e) = commit(db, &p, false) {
+            if let Some(plan) = &p.ssh_move {
+                plan.check_login()?;
+            }
+            let result = (|| -> Result<()> {
+                if let Some(plan) = &p.ssh_move {
+                    ensure!(
+                        matches!(firewall::status(&p.next)?, "observe" | "enforce"),
+                        "staged firewall changed"
+                    );
+                    plan.commit()?;
+                    firewall::apply(&mut p.next, &db.bans()?)?;
+                    db.set("counters", &(0i64, 0i64))?;
+                }
+                commit(db, &p, false)
+            })();
+            if let Err(e) = result {
                 if db.get::<Pending>("pending")?.is_some() {
                     undo(db, &p)?
                 }

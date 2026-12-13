@@ -146,6 +146,16 @@ pub(crate) fn series(v: &Value) -> String {
 }
 fn action(v: &Value, en: bool) {
     if let Some(code) = v["confirmation_code"].as_str() {
+        if let Some(port) = v["ssh_move"]["to"].as_u64() {
+            println!(
+                "  {}  ssh -p {port} user@host",
+                if en {
+                    "Use the NEW port"
+                } else {
+                    "请从新端口登录后再确认"
+                }
+            );
+        }
         let remain = (v["pending_until"]
             .as_i64()
             .or_else(|| v["until"].as_i64())
@@ -391,6 +401,26 @@ fn entries(rows: &[Value], lang: &str) {
 }
 pub fn display(v: &Value, lang: &str) {
     let en = lang == "en";
+    if v["changes"].is_object()
+        && let Some(port) = v["ssh_move"]["to"].as_u64()
+    {
+        println!(
+            "  {} TCP {port}",
+            if en {
+                "Keep the current SSH session. Allow inbound"
+            } else {
+                "保留当前 SSH 会话，先在云安全组和其他防火墙放行"
+            }
+        );
+        println!(
+            "  {}  ssh -p {port} user@host",
+            if en {
+                "Confirm via the new port within 120s"
+            } else {
+                "切换后 120 秒内从新端口确认"
+            }
+        );
+    }
     if v.get("verification").is_some() {
         dashboard(v, en);
         return;
@@ -708,7 +738,7 @@ pub fn display(v: &Value, lang: &str) {
                 }
                 continue;
             }
-            if k == "policy_digest" && v.get("pending").is_some() {
+            if k == "ssh_move" || (k == "policy_digest" && v.get("pending").is_some()) {
                 continue;
             }
             println!("  {:<14}  {}", local(k, lang), brief(x, lang));

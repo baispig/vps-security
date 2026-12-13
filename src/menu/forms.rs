@@ -114,6 +114,7 @@ impl Console<'_> {
                 "apply",
                 "remote_confirmation",
                 "base_generation",
+                "ssh_move",
                 "sources",
             ] {
                 map.remove(field);
@@ -222,6 +223,22 @@ impl Console<'_> {
                 );
             }
         }
+        if let Some(port) = doc["ssh_move"]["to"].as_u64() {
+            println!(
+                "  {}",
+                self.tr(
+                    "先放行云安全组和其他防火墙的新 TCP 端口，保留旧端口和当前会话。",
+                    "Allow the new TCP port in upstream firewalls. Keep your old session open."
+                )
+            );
+            println!(
+                "  {} ssh -p {port} user@host",
+                self.tr(
+                    "应用后另开终端登录，再进入菜单按 C 确认。示例",
+                    "Sign in separately, then confirm with C. Example"
+                )
+            );
+        }
         if !self.review(&doc, self.tr("应用以上变更？", "Apply changes?"))? {
             return Ok(Back);
         }
@@ -250,6 +267,17 @@ impl Console<'_> {
             println!("  {}", self.tr("已无待确认变更。", "Nothing pending."));
             return Ok(Pause);
         };
+        if keep && let Some(plan) = &p.ssh_move {
+            plan.check_login()?;
+            println!(
+                "  {} TCP {}",
+                self.tr(
+                    "确认后关闭旧端口",
+                    "Confirmation closes the old listener on"
+                ),
+                plan.from
+            );
+        }
         if keep && p.remote && policy::session().is_none_or(|start| start <= p.tick) {
             println!("  {}",self.tr("本窗口不能确认。请在变更后新建独立 SSH 连接，打开菜单按 C。","Use a fresh SSH connection created after the change. Open the menu and press C."));
             return Ok(Pause);
@@ -979,7 +1007,33 @@ impl Console<'_> {
                     self.edit_list(false, true)
                 };
             }
-            Trust => return self.timed(true),
+            Trust => {
+                let old = self.db.head()?.policy.ssh_port;
+                println!("  SSH  ·  TCP {old}");
+                let which = field!(self.pick(
+                    tr("SSH 操作", "SSH action"),
+                    &[
+                        tr("更换 SSH 端口", "Move the SSH port"),
+                        tr("设置或撤销临时信任", "Set or revoke temporary trust")
+                    ]
+                ));
+                if which == 2 {
+                    return self.timed(true);
+                }
+                let port = field!(self.ask(
+                    tr("新 SSH 端口", "New SSH port"),
+                    |s| {
+                        s.parse::<u16>()
+                            .ok()
+                            .filter(|n| *n != old && (*n == 22 || *n >= 1024))
+                    },
+                    tr(
+                        "请选择不同的端口 1024–65535，或 22",
+                        "Choose another port from 1024–65535 or 22"
+                    )
+                ));
+                return self.preview(vec!["ssh-port".into(), port.to_string()]);
+            }
             Unban => {
                 return self.unban(field!(self.ask(
                     tr("IP 或网段", "IP or CIDR"),

@@ -128,7 +128,7 @@ pub fn timed(b: &Ban, exists: bool) -> Result<()> {
     }
     crate::netlink::change(b, exists)
 }
-pub fn render(s: &State, bans: &[Ban], replace: bool) -> Result<String> {
+fn render(s: &State, bans: &[Ban], replace: bool, previous: Option<u16>) -> Result<String> {
     let p = &s.policy;
     s.valid()?;
     let mut t = String::new();
@@ -157,6 +157,12 @@ pub fn render(s: &State, bans: &[Ban], replace: bool) -> Result<String> {
             t += &format!("set {name}{v} {{ type ipv{v}_addr; flags interval; }}\n");
         }
     }
+    // During a move both ports retain the same SSH guard, per-entry
+    // lists, rate limits and management address exemption.
+    let port = previous.map_or_else(
+        || p.ssh_port.to_string(),
+        |n| format!("{{ {n}, {} }}", p.ssh_port),
+    );
     for (_, path) in ingress::profiles(p) {
         use ingress::Test;
         let id = &path.id;
@@ -167,7 +173,6 @@ pub fn render(s: &State, bans: &[Ban], replace: bool) -> Result<String> {
         };
         let hit = format!("counter name count_{id} counter name {total} {verdict}");
         t += &format!("counter count_{id} {{ }}\nchain {id} {{\n");
-        let port = p.ssh_port;
         for test in path.tests {
             let pair = |name: &str, action: &str| {
                 format!("ip saddr @{name}4 {action}\nip6 saddr @{name}6 {action}\n")
@@ -207,7 +212,7 @@ pub fn render(s: &State, bans: &[Ban], replace: bool) -> Result<String> {
     t += "chain input_guard {\ntype filter hook input priority -5; policy accept;\niifname \"lo\" return\nct state established,related return\nct direction reply return\nip6 hoplimit 255 icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert } return\n";
     if let Some(ip) = p.admin {
         let proto = if ip.is_ipv4() { "ip" } else { "ip6" };
-        t += &format!("{proto} saddr {ip} tcp dport {} return\n", p.ssh_port);
+        t += &format!("{proto} saddr {ip} tcp dport {port} return\n");
     }
     // goto prevents fall-through to the default policy, including for an
     // observed hit or an explicit exemption.
@@ -217,7 +222,12 @@ pub fn render(s: &State, bans: &[Ban], replace: bool) -> Result<String> {
         .enumerate()
         .filter(|(_, r)| !r.entry.forward)
     {
-        t += &format!("{} dport {} goto svc{i}\n", r.entry.proto(), r.entry.port)
+        let destination = if r.entry.ssh(p) {
+            port.clone()
+        } else {
+            r.entry.port.to_string()
+        };
+        t += &format!("{} dport {destination} goto svc{i}\n", r.entry.proto())
     }
     t += "goto sources\n}\n";
     if !p.ports.is_empty() {
@@ -252,11 +262,14 @@ pub fn render(s: &State, bans: &[Ban], replace: bool) -> Result<String> {
     Ok(t)
 }
 pub fn apply(s: &mut State, bans: &[Ban]) -> Result<()> {
+    apply_ports(s, bans, None)
+}
+pub fn apply_ports(s: &mut State, bans: &[Ban], previous: Option<u16>) -> Result<()> {
     let active = exists()?;
     if active {
         own()?;
     }
-    let data = render(s, bans, active)?;
+    let data = render(s, bans, active, previous)?;
     commit(&data)?;
     s.kernel = fingerprint()?;
     Ok(())
@@ -279,7 +292,7 @@ fn valid_scope() -> Result<()> {
     let mut s = State::default();
     s.policy.asns.clear();
     s.policy.drop_feed = false;
-    let x = render(&s, &[], false)?;
+    let x = render(&s, &[], false, None)?;
     assert!(!x.contains("hook forward"));
     assert!(!x.contains("flush ruleset"));
     s.policy.mode = "docker".into();
@@ -287,7 +300,7 @@ fn valid_scope() -> Result<()> {
     s.policy.profile = "custom".into();
     s.policy.guard = true;
     s.policy.observe = true;
-    let x = render(&s, &[], false)?;
+    let x = render(&s, &[], false, None)?;
     assert!(x.contains("ct original proto-dst { 443 }"));
     assert!(x.contains("counter name observed return"));
     assert!(x.contains("goto forward_sources"));

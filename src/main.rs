@@ -136,6 +136,7 @@ mod menu;
 mod monitor;
 mod policy;
 mod service;
+mod ssh_port;
 mod ui;
 mod update;
 use clap::{Parser, Subcommand};
@@ -276,6 +277,14 @@ enum Action {
     },
     /// 更新 SSH 管理地址 / Rotate SSH exemption
     Rotate,
+    /// 双端口切换 OpenSSH / Move SSH after testing a second listener
+    SshPort {
+        port: u16,
+        #[arg(long)]
+        commit: bool,
+        #[arg(long, requires = "commit")]
+        digest: Option<String>,
+    },
     /// 导出当前策略 / Export policy
     Export,
     /// 刷新在线名单 / Refresh feeds
@@ -552,7 +561,7 @@ fn summary(db: &Db) -> Result<Value> {
         "unchecked"
     };
     let mut view = json!({"configured":true,"firewall":firewall,"sampled_at":now(),"boot_id":policy::boot()?,
-    "confirmation_code":pending.as_ref().map(|p|&p.confirmation),"pending_until":pending.as_ref().map(|p|p.deadline),"confirmed_generation":db.generation()?,
+    "confirmation_code":pending.as_ref().map(|p|&p.confirmation),"pending_until":pending.as_ref().map(|p|p.deadline),"confirmed_generation":db.generation()?,"ssh_move":pending.as_ref().and_then(|p|p.ssh_move.as_ref()),
     "generation":h.generation,"mode":s.mode,"profile":s.profile,"guard":s.guard,"rate":s.rate,"harden":s.harden,"heal":s.heal,"ssh":s.ssh_port,
     "active_entries":db.count_bans()?,"drops_since_reload":drops,"observed_since_reload":obs,
     "feed_count":h.feeds,"stale_count":h.stale,"telegram":Path::new(TOKEN).exists(),"last_deep_check":last,"verification":verification,
@@ -567,13 +576,40 @@ fn summary(db: &Db) -> Result<Value> {
 fn diagnose(db: &Db, ip: IpAddr, entry: ingress::Entry, compare: bool) -> Result<Value> {
     let candidate = db.get::<policy::Pending>("pending")?;
     let pending = candidate.is_some();
+    let secondary = candidate
+        .as_ref()
+        .and_then(|p| p.ssh_move.as_ref())
+        .map(|m| ingress::Entry {
+            forward: false,
+            udp: false,
+            port: m.from,
+        });
     let s = if let Some(p) = candidate {
         p.next
     } else {
         db.state()?
     };
     let bans = db.bans()?;
-    let mut result = ingress::explain(&s, &bans, ip, entry);
+    // Both listeners share the new SSH path while the move is pending.
+    let explain = |path: ingress::Entry| {
+        if Some(path) == secondary {
+            let mut row = ingress::explain(
+                &s,
+                &bans,
+                ip,
+                ingress::Entry {
+                    port: s.policy.ssh_port,
+                    ..path
+                },
+            );
+            row["entry"] = json!(path);
+            row["port"] = json!(path.port);
+            row
+        } else {
+            ingress::explain(&s, &bans, ip, path)
+        }
+    };
+    let mut result = explain(entry);
     if compare {
         use ingress::Entry;
         let mut entries = std::collections::BTreeSet::from([
@@ -589,18 +625,14 @@ fn diagnose(db: &Db, ip: IpAddr, entry: ingress::Entry, compare: bool) -> Result
                 port: 443,
             },
         ]);
+        entries.extend(secondary);
         entries.extend(s.policy.services.iter().map(|r| r.entry));
         entries.extend(s.policy.ports.iter().map(|port| Entry {
             forward: true,
             udp: false,
             port: *port,
         }));
-        result["comparison"] = Value::Array(
-            entries
-                .into_iter()
-                .map(|e| ingress::explain(&s, &bans, ip, e))
-                .collect(),
-        );
+        result["comparison"] = Value::Array(entries.into_iter().map(explain).collect());
     }
     let actual = firewall::status(&s);
     let ok = matches!(&actual, Ok("observe" | "enforce"))
@@ -700,7 +732,10 @@ fn execute(db: &Db, act: Action, language: &str) -> Result<Value> {
             );
             if let Some((ip, port)) = peer() {
                 p.admin = Some(ip);
-                p.ssh_port = port;
+                if let Some(active) = &old {
+                    ssh_port::current_endpoint(&active.policy, port)?;
+                }
+                ssh_port::rebind(&mut p, port)?;
             } else {
                 p.admin = old.as_ref().and_then(|s| s.policy.admin);
             }
@@ -719,12 +754,18 @@ fn execute(db: &Db, act: Action, language: &str) -> Result<Value> {
             p.preset(&level)?;
             policy_change(db, Some(old), p, commit, safe, false, digest)
         }
+        SshPort {
+            port,
+            digest,
+            commit,
+        } => ssh_port::run(db, port, digest, commit),
         Rotate => {
             let (ip, port) = peer().context("use an SSH login")?;
             let old = db.state()?;
             let mut p = old.policy.clone();
             p.admin = Some(ip);
-            p.ssh_port = port;
+            ssh_port::current_endpoint(&old.policy, port)?;
+            ssh_port::rebind(&mut p, port)?;
             policy_change(db, Some(old), p, true, true, false, None)
         }
         Harden {
@@ -846,7 +887,10 @@ fn execute(db: &Db, act: Action, language: &str) -> Result<Value> {
             );
             if let Some((ip, port)) = peer() {
                 s.policy.admin = Some(ip);
-                s.policy.ssh_port = port;
+                ssh_port::current_endpoint(&old.policy, port)?;
+                ssh_port::rebind(&mut s.policy, port)?;
+            } else {
+                ssh_port::rebind(&mut s.policy, old.policy.ssh_port)?;
             }
             if !commit {
                 return preview_change(db, Some(&old), &s, true);

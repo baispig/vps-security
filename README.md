@@ -27,6 +27,7 @@
 | 确认防护是否正常 | 01 健康检查 | `sudo vps-security health` |
 | 同一 IP 对比 SSH、网站和转发入口 | 02 查 IP 拦截原因 | `sudo vps-security check 192.0.2.9 --compare` |
 | 永久封禁 IP 或网段 | 07 → 永久封禁 → 选范围 | `sudo vps-security list block add 192.0.2.9 --preview` |
+| 换 SSH 登录端口 | 09 → 更换 SSH 端口 | `sudo vps-security ssh-port 22442` 只预览 |
 | 解除临时或永久封禁 | 08 解除封禁 | `sudo vps-security check 192.0.2.9 --compare` 先查原因 |
 | 只给网站跳过 AS31898 | 12 端口规则 | `sudo vps-security service host/tcp/443 --skip AS31898`，先预览 |
 | 只给特定入口加白名单 | 10 黑名单与白名单 | `sudo vps-security list allow add 192.0.2.9 --entry host/tcp/443 --preview` |
@@ -40,6 +41,12 @@
 进入 `07` → `2 永久封禁` → `1 仅 SSH`，核对界面显示的 SSH 端口，输入 IP 或网段。检查预览后输入 `y`。出现确认倒计时就保留原会话，另开独立 SSH 连接，用菜单 `C` 确认。已确认的规则重启后仍保留，不会在 30 天后自动解除。
 
 误封时通过原有会话或主机控制台进入 `08`，输入 IP，选择要解除的那条规则。需要限时封禁时用 `07` → `1`，最长 30 天，作用于所有受管入口。[封禁类型和恢复步骤](docs/operations.md#选择封禁方式)
+
+## 更换 SSH 登录端口
+
+先在云安全组和其他防火墙放行新 TCP 端口，保留旧端口和当前连接。打开 `09 SSH 端口与信任 → 1 更换 SSH 端口`，输入新端口并核对预览。启用后有 120 秒用新端口独立登录，在新连接打开菜单，按 `C` 确认。新连接失败时，在原窗口按 `X` 撤销。
+
+只处理默认 22 或此前通过本工具设置的端口。使用 SELinux、自定义监听配置、端口转发或外部防火墙时，先看[适用条件与恢复步骤](docs/operations.md#更换-ssh-端口)。工具不会自动修改密码、密钥或云端防火墙。
 
 ## 只对网站放宽规则
 

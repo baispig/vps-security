@@ -272,12 +272,26 @@ impl Console<'_> {
         }
         let hint = if let Some(t) = view.pending() {
             let s = (t - now()).max(0);
-            match (en, compact) {
-                (true, true) => format!("{s}s  C Confirm · X Cancel"),
-                (true, false) => format!("Pending · {s}s   C Confirm in fresh SSH   X Undo"),
-                (false, true) => format!("待确认 {s}s   C 确认   X 撤销"),
-                (false, false) => {
-                    format!("待确认 · 剩 {s} 秒    C 在新 SSH 连接确认    X 撤销本次变更")
+            if let Some(to) = v["ssh_move"]["to"].as_u64() {
+                let from = &v["ssh_move"]["from"];
+                match (en, compact) {
+                    (true, true) => format!("{s}s  SSH {to} C Keep  X Undo"),
+                    (false, true) => format!("{s}s  新端口 {to}  C 确认 X 撤销"),
+                    (true, false) => {
+                        format!("SSH {from} → {to}   {s}s   C Confirm from {to}   X Undo")
+                    }
+                    (false, false) => {
+                        format!("SSH {from} → {to} · 剩 {s} 秒   C 从新端口 {to} 确认   X 撤销")
+                    }
+                }
+            } else {
+                match (en, compact) {
+                    (true, true) => format!("{s}s  C Confirm · X Cancel"),
+                    (true, false) => format!("Pending · {s}s   C Confirm in fresh SSH   X Undo"),
+                    (false, true) => format!("待确认 {s}s   C 确认   X 撤销"),
+                    (false, false) => {
+                        format!("待确认 · 剩 {s} 秒    C 在新 SSH 连接确认    X 撤销本次变更")
+                    }
                 }
             }
         } else if !view.fallback.is_empty() || v["verification"] == "fault" {
