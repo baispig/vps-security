@@ -257,16 +257,14 @@ pub fn stage(db: &Db, mut next: State, base: u64, background: bool, safe: bool) 
     )
 }
 fn commit(db: &Db, p: &Pending, acknowledged: bool) -> Result<()> {
+    let checked = if acknowledged {
+        firewall::structure(&db::Head::from_state(&p.next))?
+    } else {
+        firewall::status(&p.next)?
+    };
     ensure!(
-        matches!(
-            if acknowledged {
-                firewall::structure(&db::Head::from_state(&p.next))?
-            } else {
-                firewall::status(&p.next)?
-            },
-            "observe" | "enforce"
-        ),
-        "staged firewall failed verification"
+        matches!(checked, "observe" | "enforce"),
+        "staged firewall failed verification: {checked}"
     );
     if !acknowledged {
         ensure!(

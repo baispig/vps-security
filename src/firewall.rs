@@ -258,12 +258,54 @@ fn valid_scope() -> Result<()> {
     Ok(())
 }
 
+// A multipart set dump can straddle a kernel table resize. A mismatch
+// never counts as a match. Require two new, complete, matching reads before
+// accepting a previously inconsistent snapshot. Propagate read errors.
+fn consistent_members(mut read: impl FnMut() -> Result<bool>) -> Result<bool> {
+    if read()? {
+        return Ok(true);
+    }
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    Ok(read()? && read()?)
+}
 pub fn status(s: &State) -> Result<&'static str> {
-    let st = structure(&db::Head::from_state(s))?;
-    if matches!(st, "enforce" | "observe") && !static_matches(s)? {
+    let head = db::Head::from_state(s);
+    let st = structure(&head)?;
+    if !matches!(st, "enforce" | "observe") {
+        return Ok(st);
+    }
+    let mut reads = 0;
+    if !consistent_members(|| {
+        reads += 1;
+        static_matches(s)
+    })? {
         return Ok("static drift");
     }
+    if reads > 1 {
+        // A recovered membership check is valid only for the same structure.
+        let verified = structure(&head)?;
+        if verified == st {
+            eprintln!("名单已连续两次完整复核通过，规则结构一致。");
+        }
+        return Ok(verified);
+    }
     Ok(st)
+}
+
+#[test]
+fn full_membership_checks_are_fail_closed() -> Result<()> {
+    for (samples, ok) in [
+        (&[true][..], true),
+        (&[false, false][..], false),
+        (&[false, true, false][..], false),
+        (&[false, true, true][..], true),
+    ] {
+        let mut reads = samples.iter();
+        assert_eq!(consistent_members(|| Ok(*reads.next().unwrap()))?, ok);
+        assert_eq!(reads.len(), 0);
+    }
+    assert!(consistent_members(|| bail!("interrupted read")).is_err());
+    Ok(())
 }
 pub fn scalar(ip: IpAddr) -> u128 {
     match ip {
@@ -348,6 +390,12 @@ fn static_matches(s: &State) -> Result<bool> {
                 expected.sort_unstable();
                 actual.sort_unstable();
                 if expected != actual {
+                    let duplicates = actual.windows(2).filter(|pair| pair[0] == pair[1]).count();
+                    eprintln!(
+                        "核验 {name}{v} 时内容不一致，预期 {} 项，读取 {} 项，其中重复 {duplicates} 项",
+                        expected.len(),
+                        actual.len()
+                    );
                     return Ok(false);
                 }
                 continue;
@@ -375,6 +423,10 @@ fn static_matches(s: &State) -> Result<bool> {
                 check(p)
             }
             if !valid || at != expect.len() {
+                eprintln!(
+                    "核验 {name}{v} 时范围不一致，预期 {} 段，读取 {at} 段",
+                    expect.len()
+                );
                 return Ok(false);
             }
         }
