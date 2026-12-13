@@ -5,10 +5,10 @@ set -euo pipefail
 umask 077
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 repo=baispig/vps-security
-tag=v3.0.0
-commit=b2903711cecbcbff5af4a37f7b2541a1c3811eb4
-sha_x86_64=36ef30d7d9a223578ebee418faa578a6b5f06f32c11764a2197564777f896f0f
-sha_aarch64=303e1634c624f633ddeadf6bfdbada1c4b769a130295399413b6b4cf0a2f4415
+tag=v3.1.0
+commit=bfc7d74244734c4b91538bafcca1a41f86fba699
+sha_x86_64=210902975c47ffd1a386ff81688fa8e7ae70bc20557e8cbf16f23eb68b2b445b
+sha_aarch64=1e119d49e45090743f1f3bd508bbebfbc94c54723f19eec7ad0eb1e8b8028533
 bin=/usr/local/sbin/vps-security
 tmp='' stage='' prefix='' mode=host port='' binary=''
 observe=0 offline=0 heal=0 verify=0 check=0 mode_set=0 upgrade=0
