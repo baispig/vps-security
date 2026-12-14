@@ -102,6 +102,8 @@ try:
     assert "入口对比" in direct and "未命中" in direct
     send("", home)
 
+    assert "公钥成功" in send("15", "回车返回首页 > ")
+    send("", home)
     assert "场景" in send("29", "检测场景 > ")
     assert "自动封禁" not in send("3", "处理方式 > ")
     send("0", home)
@@ -109,6 +111,7 @@ try:
     initial = command("defense")
     assert initial["guard"] and initial["rate"] and initial["defense"]["slow"] == "block"
     panel = send("10", "SSH 防御 > ")
+    assert "公钥记录" in panel and "公钥失败" in panel
     assert "推荐" in panel and "90 天内第 5 次" in panel and "低频失败" in panel
     send("3", "[y/N] > ")
     send("n", home)

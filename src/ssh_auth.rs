@@ -11,6 +11,7 @@ pub struct Options {
     pub keys: bool,
     pub no_root: bool,
     pub idle_minutes: u16,
+    pub verbose: bool,
 }
 impl Options {
     fn encode(&self) -> Result<String> {
@@ -22,6 +23,9 @@ impl Options {
             return Ok(String::new());
         }
         let mut s = format!("# vps-security 5 {}\n", serde_json::to_string(self)?);
+        if self.verbose {
+            s.push_str("LogLevel VERBOSE\n");
+        }
         if self.keys {
             s.push_str("PasswordAuthentication no\nKbdInteractiveAuthentication no\nAuthenticationMethods publickey\n")
         }
@@ -85,7 +89,9 @@ fn inspect(context: Option<&str>) -> Result<Settings> {
         .filter(|(k, _)| {
             matches!(
                 *k,
-                "passwordauthentication"
+                "loglevel"
+                    | "fingerprinthash"
+                    | "passwordauthentication"
                     | "permitrootlogin"
                     | "pubkeyauthentication"
                     | "kbdinteractiveauthentication"
@@ -100,6 +106,23 @@ fn inspect(context: Option<&str>) -> Result<Settings> {
         })
         .map(|(k, v)| (k.to_owned(), v.to_owned()))
         .collect())
+}
+fn describe(settings: &Settings) -> Value {
+    let level = settings.get("loglevel").map(|v| v.to_ascii_uppercase());
+    let coverage = match (
+        settings.get("pubkeyauthentication").map(String::as_str),
+        level.as_deref(),
+    ) {
+        (Some("no"), _) => "disabled",
+        (_, Some("VERBOSE" | "DEBUG" | "DEBUG1" | "DEBUG2" | "DEBUG3")) => "detailed",
+        (_, Some("INFO")) => "partial",
+        (_, Some("ERROR" | "FATAL" | "QUIET")) => "minimal",
+        _ => "unknown",
+    };
+    json!({"level":level,"publickey":coverage,"fingerprint_hash":settings.get("fingerprinthash")})
+}
+pub fn logging() -> Value {
+    describe(&inspect(None).unwrap_or_default())
 }
 fn transport() -> Result<(String, String, u16)> {
     let raw = transport_env().context("需要来自 SSH 的管理会话")?;
@@ -126,6 +149,9 @@ fn transport() -> Result<(String, String, u16)> {
             "-b",
             "-n",
             "300",
+            "--reverse",
+            "-g",
+            "^Accepted ",
             "-o",
             "cat",
             "_COMM=sshd",
@@ -139,7 +165,6 @@ fn transport() -> Result<(String, String, u16)> {
     let suffix = format!(" for {user} from {addr} port {remote} ");
     let last = log
         .lines()
-        .rev()
         .find(|l| l.starts_with("Accepted ") && l.contains(&suffix));
     ensure!(
         last.is_some_and(|l| l.starts_with(&prefix)),
@@ -179,9 +204,23 @@ impl Plan {
     }
     fn verify(&self) -> Result<()> {
         capture("sshd", &["-t"]).context("sshd -t rejected changes")?;
+        if self.after.verbose {
+            ensure!(
+                inspect(None)?
+                    .get("loglevel")
+                    .is_some_and(|s| s.eq_ignore_ascii_case("VERBOSE")),
+                "全局 LogLevel 未生效，检查 Include 顺序"
+            );
+        }
         for who in [&self.user[..], "root"] {
             let map = inspect(Some(&format!("user={who},{}", self.context)))?;
             let val = |k: &str| map.get(k).map(String::as_str).unwrap_or("");
+            if self.after.verbose {
+                ensure!(
+                    val("loglevel").eq_ignore_ascii_case("VERBOSE"),
+                    "当前连接的 LogLevel 未生效，检查 Match 规则"
+                );
+            }
             if self.after.keys {
                 ensure!(
                     val("pubkeyauthentication") == "yes"
@@ -250,8 +289,9 @@ pub fn run(
             )))
             .ok()
         });
+        let global = inspect(None)?;
         return Ok(
-            json!({"managed":current().ok(),"defaults":inspect(None)?,"connection":actual,"backup":db.get::<Options>("auth-backup")?,"keys":integrity::keys(&host::inventory(None))}),
+            json!({"ssh_logging":describe(&global),"managed":current().ok(),"defaults":global,"connection":actual,"backup":db.get::<Options>("auth-backup")?,"keys":integrity::keys(&host::inventory(None))}),
         );
     }
     policy::ready(db)?;
@@ -265,11 +305,15 @@ pub fn run(
     let mut after = before.clone();
     match action.as_str() {
         "keys" => after.keys = true,
+        "verbose" => after.verbose = true,
+        "log-default" => after.verbose = false,
         "no-root" => after.no_root = true,
         "idle" => after.idle_minutes = minutes.context("需要空闲时长（分钟）")?,
         "restore" => after = db.get("auth-backup")?.context("没有本工具的上次配置")?,
         "reset" => after = Options::default(),
-        _ => bail!("status | keys | no-root | idle MINUTES | restore | reset"),
+        _ => bail!(
+            "status | keys | no-root | idle MINUTES | verbose | log-default | restore | reset"
+        ),
     }
     ensure!(before != after, "当前设置未变化");
     ensure!(
@@ -277,6 +321,16 @@ pub fn run(
         "请先用具有 sudo 权限的非 root 用户通过公钥登录"
     );
     let settings = inspect(Some(&format!("user={user},{context}")))?;
+    let global = inspect(None)?;
+    if after.verbose && !before.verbose {
+        for map in [&settings, &global] {
+            ensure!(
+                map.get("loglevel")
+                    .is_some_and(|s| s.eq_ignore_ascii_case("INFO")),
+                "仅支持从 INFO 增强到 VERBOSE。已是详细日志或存在自定义日志策略，请保留现有配置并核对 ssh-access"
+            );
+        }
+    }
     if after.keys && !before.keys {
         ensure!(
             matches!(
@@ -287,9 +341,7 @@ pub fn run(
         );
         ensure!(
             matches!(
-                inspect(None)?
-                    .get("authenticationmethods")
-                    .map(String::as_str),
+                global.get("authenticationmethods").map(String::as_str),
                 Some("any" | "publickey")
             ),
             "保留全局认证要求"
@@ -318,7 +370,12 @@ pub fn run(
         context,
         port,
     };
-    let token = hash(&serde_json::to_vec(&(&plan, old.generation, settings))?);
+    let token = hash(&serde_json::to_vec(&(
+        &plan,
+        old.generation,
+        settings,
+        global,
+    ))?);
     if !apply {
         return Ok(
             json!({"base_generation":old.generation,"changes":{"ssh_auth":plan.changes()},"policy_digest":token,"remote_confirmation":true}),
@@ -341,5 +398,35 @@ fn never_enable_authentication_methods() -> Result<()> {
     );
     o.idle_minutes = 1;
     assert!(o.encode().is_err());
+    Ok(())
+}
+
+#[test]
+fn verbose_is_independent_and_preserves_canonical_settings() -> Result<()> {
+    let mut o = Options {
+        keys: true,
+        ..Options::default()
+    };
+    let before = o.encode()?;
+    o.verbose = true;
+    let new = o.encode()?;
+    assert!(
+        new.contains("LogLevel VERBOSE\n") && new.contains("AuthenticationMethods publickey\n")
+    );
+    o.verbose = false;
+    assert_eq!(before, o.encode()?);
+    let mut s = Settings::new();
+    assert_eq!(describe(&s)["publickey"], "unknown");
+    for (level, result) in [
+        ("INFO", "partial"),
+        ("VERBOSE", "detailed"),
+        ("ERROR", "minimal"),
+        ("debug1", "detailed"),
+    ] {
+        s.insert("loglevel".into(), level.into());
+        assert_eq!(describe(&s)["publickey"], result);
+    }
+    s.insert("pubkeyauthentication".into(), "no".into());
+    assert_eq!(describe(&s)["publickey"], "disabled");
     Ok(())
 }

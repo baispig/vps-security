@@ -1019,8 +1019,7 @@ impl Console<'_> {
             }
             Explain => return self.explain(seed),
             Logins => {
-                self.run_cli(["events", "--kind", "accepted", "--limit", "10"])?;
-                self.run_cli(["events", "--kind", "failed", "--limit", "10"])?;
+                self.run_cli(["logins"])?;
             }
             Daily => {
                 self.run_cli(["report"])?;

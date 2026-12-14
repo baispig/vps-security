@@ -7,6 +7,9 @@
 | `status` | root 读取当前结构、阶段、计数、上一份深检和回执。普通用户读取去除确认码的快照，超过 125 秒或跨启动会报过期 |
 | `health` | 深检全部静态集合、动态到期时间、SSH 索引、备份、名单和后台服务。问题返回 2，执行失败返回 1 |
 | `health --repair` | 核对后重建派生索引或丢失的表，校正动态成员及期限。外部修改的静态规则需要管理员检查 |
+| `defense`、`logins --limit 20` | 查看自动封禁动作和公钥日志范围，或查看最近认证和今日分类统计。`--limit` 可选 1–500 |
+| `ssh-access`、`ssh-access verbose`、`ssh-access log-default` | 查看全局与当前会话配置，预览开启或撤销详细日志。提交前请看[公钥防护](protection.md#公钥登录防护) |
+| `keys` | 查看本机授权文件、指纹、权限和相对基线的指纹增删 |
 | `ssh-port 22442` | 预览登录端口切换，配合 `--commit --digest` 暂时并行监听新旧端口。[确认与恢复](operations.md#更换-ssh-端口) |
 | `audit --record --digest HASH`、`audit` | 记录和对比文件、监听、权限及 UID 0 账号基线，单独报告不可读取项 |
 | `score`、`report` | 查看已核实检查项和 UTC 日报。计数按包统计，重启或跨日采样可能造成偏差 |
@@ -18,6 +21,8 @@
 
 | 字段 | 含义 |
 | --- | --- |
+| `ssh_logging.publickey` | `defense`、`logins`、`ssh-access` 的公钥日志范围。`partial` 可能漏记，`detailed` 详细，`minimal` 日志不足，`disabled` 全局关闭公钥认证，`unknown` 未能核实 |
+| `ssh_today`、`ssh_signals` | `logins`、`defense` 提供 UTC 当日分类，`report` 提供对应日期的分类。`invalid_user` 包含在各类失败中。`key_rejections` 和 `preauth_closed` 单独统计日志，不参与阈值相加 |
 | `generation`、`pending_until`、`receipt` | 策略代号、待确认截止时间和最近一次结果 |
 | `entry_count`、`entry_counters` | 独立入口数，以及默认链和独立入口的重载后包计数。`drop` 是实际丢弃，`observe` 是观察命中 |
 | `source_errors`、`next_refresh` | 每个失败来源的原因和下次重试时间，以及计划刷新时间 |

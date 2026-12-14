@@ -10,6 +10,11 @@ pub(crate) fn local<'a>(s: &'a str, lang: &str) -> &'a str {
         "bindings" => "发布端口",
         "findings" => "风险与建议",
         "authorized_keys" => "登录公钥",
+        "verbose" => "详细公钥日志",
+        "loglevel" => "日志级别",
+        "fingerprinthash" => "指纹摘要",
+        "new_key" => "首次使用的公钥",
+        "key_mismatch" => "公钥与基线不符",
         "ssh_auth" => "SSH登录配置",
         "ssh_allow" => "SSH允许来源",
         "ssh-allow" => "SSH来源限制",
@@ -609,8 +614,135 @@ fn defense_card(v: &Value, lang: &str) {
         v["permanent_auto"]
     );
 }
+pub(crate) fn coverage(v: &Value, en: bool) -> &'static str {
+    let pair = match strval(&v["ssh_logging"]["publickey"]) {
+        "partial" => ("部分", "partial"),
+        "detailed" => ("详细", "detailed"),
+        "disabled" => ("认证关闭", "disabled"),
+        "minimal" => ("不足", "minimal"),
+        _ => ("未知", "unknown"),
+    };
+    if en { pair.1 } else { pair.0 }
+}
+
+fn ssh_activity(v: &Value, en: bool) {
+    let tr = |zh: &'static str, eng: &'static str| if en { eng } else { zh };
+    let log = &v["ssh_logging"];
+    if log.is_object() {
+        let level = log["level"].as_str().unwrap_or("?");
+        println!(
+            "  {}  {level} · {} {}",
+            tr("全局 SSH 日志", "Global SSH log"),
+            tr("公钥记录", "Key logs"),
+            coverage(v, en)
+        );
+        println!(
+            "  {}",
+            match strval(&log["publickey"]) {
+                "partial" => tr(
+                    "部分公钥失败会漏记。12 → 6 可增强日志，不改变登录方式。",
+                    "May miss rejected keys. 12 → 6 enables detailed logs without changing authentication."
+                ),
+                "detailed" => tr(
+                    "按连接合并被拒公钥。最终登录成功则不计公钥失败。",
+                    "Rejected keys on one connection count once. Success cancels the key failure."
+                ),
+                "minimal" => tr(
+                    "日志级别过低，可能同时缺少成功和失败记录，请检查 12。",
+                    "Login records may be missing. Check log level in 12."
+                ),
+                "disabled" => tr(
+                    "全局已关闭公钥认证。检查 12 中的当前会话设置。",
+                    "Public keys disabled globally. Check session settings in 12."
+                ),
+                _ => tr(
+                    "无法读取 sshd 全局配置，请检查 sshd -T。",
+                    "Unable to read global SSH settings. Check sshd -T."
+                ),
+            }
+        );
+        if v["journal_active"] == false {
+            println!(
+                "  ! {}",
+                tr(
+                    "监听未运行，新增记录和自动封禁可能中断 · 01",
+                    "Listener unavailable. Check 01."
+                )
+            );
+        }
+    }
+    let s = if v["ssh_today"].is_object() {
+        &v["ssh_today"]
+    } else {
+        &v["ssh_signals"]
+    };
+    if s.is_object() {
+        let date = v["utc"].as_str().unwrap_or(tr("今日", "Today"));
+        println!(
+            "  {date} UTC · {} {}  {} {}  {} {}  {} {}",
+            tr("密码失败", "Password failures"),
+            s["password_failed"],
+            tr("公钥失败", "Key failures"),
+            s["publickey_failed"],
+            tr("其他失败", "Other failures"),
+            s["other_failed"],
+            tr("其中无效用户", "Incl. invalid users"),
+            s["invalid_user"]
+        );
+        println!(
+            "  {} {}  {} {}  ·  {} {}  {} {}",
+            tr("公钥成功", "Key logins"),
+            s["publickey_accepted"],
+            tr("其他成功", "Other logins"),
+            s["other_accepted"],
+            tr("拒绝的公钥提议", "Key offers rejected"),
+            s["key_rejections"],
+            tr("认证前断开", "Pre-auth closes"),
+            s["preauth_closed"]
+        );
+    }
+}
+
 pub fn display(v: &Value, lang: &str) {
     let en = lang == "en";
+    if v["ssh_logging"].is_object() || v["ssh_signals"].is_object() {
+        ssh_activity(v, en);
+    }
+    if let Some(rows) = v["logins"].as_array() {
+        if rows.is_empty() {
+            println!(
+                "  {}",
+                if en {
+                    "No recent authentication records."
+                } else {
+                    "暂无分类认证记录。"
+                }
+            );
+        }
+        for r in rows {
+            let result = match (en, r["result"] == "accepted") {
+                (true, true) => "OK",
+                (true, false) => "FAIL",
+                (false, true) => "成功",
+                (false, false) => "失败",
+            };
+            let account = if r["invalid_user"] == true {
+                if en { "invalid user" } else { "无效用户" }
+            } else {
+                r["account"].as_str().unwrap_or("")
+            };
+            println!(
+                "  {}  {result}  {}  {}  {account}",
+                stamp(&r["time"]),
+                strval(&r["method"]),
+                strval(&r["source"])
+            );
+            if let Some(fp) = r["fingerprint"].as_str() {
+                println!("    {fp}");
+            }
+        }
+        return;
+    }
     if v["defense"].is_object() && v["ssh_defense"].is_string() {
         defense_card(v, lang);
         return;
@@ -847,6 +979,9 @@ pub fn display(v: &Value, lang: &str) {
     }
     if let Some(obj) = v.as_object() {
         for (k, x) in obj {
+            if matches!(k.as_str(), "ssh_logging" | "ssh_signals") {
+                continue;
+            }
             if !en
                 && matches!(k.as_str(), "next" | "confirmation_code" | "until")
                 && v.get("pending").is_some()
@@ -872,6 +1007,24 @@ pub fn display(v: &Value, lang: &str) {
                 && let Some(changes) = x.as_object()
             {
                 for (name, change) in changes {
+                    if name == "ssh_auth"
+                        && (change["after"]["verbose"] == true)
+                            != (change["before"]["verbose"] == true)
+                    {
+                        println!(
+                            "  {}",
+                            match (en, change["after"]["verbose"] == true) {
+                                (false, true) =>
+                                    "全局 LogLevel → VERBOSE。日志量将增加，系统日志会包含来源与指纹。请在新连接中确认。",
+                                (false, false) =>
+                                    "移除托管 LogLevel，恢复系统日志设置。公钥失败可能漏记。",
+                                (true, true) =>
+                                    "Global LogLevel → VERBOSE. More logs, including sources and fingerprints. Confirm in a fresh connection.",
+                                (true, false) =>
+                                    "Remove managed LogLevel. System settings may omit key failures.",
+                            }
+                        );
+                    }
                     if name == "defense"
                         && let Some(next) = change["after"].as_object()
                     {
@@ -1009,7 +1162,19 @@ pub fn display(v: &Value, lang: &str) {
                             f("action"),
                             f("recovery")
                         ),
-                        "changes" => println!("  {}  {}  {}", f("change"), f("type"), f("target")),
+                        "changes" => {
+                            println!("  {}  {}  {}", f("change"), f("type"), f("target"));
+                            if row["type"] == "ssh_key" {
+                                for (field, mark) in [("keys_added", "+"), ("keys_removed", "−")]
+                                {
+                                    if let Some(list) = row[field].as_array() {
+                                        for key in list {
+                                            println!("    {mark} {}", brief(key, lang));
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         _ => println!("  {}", brief(row, lang)),
                     }
                 }

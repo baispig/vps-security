@@ -24,7 +24,7 @@ jobs:
           rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt,clippy
           rustup default "$RUST_VERSION"
           for f in tests/*.sh scripts/*.sh; do bash -n "$f"; done
-          shellcheck scripts/*.sh tests/installer.sh tests/boot.sh tests/runtime.sh
+          shellcheck scripts/*.sh tests/installer.sh tests/boot.sh tests/runtime.sh tests/ssh_keys.sh
           bash tests/installer.sh
           python3 tests/docs.py
           cargo fmt --all --check

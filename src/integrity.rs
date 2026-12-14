@@ -5,6 +5,14 @@ use std::collections::BTreeSet;
 pub fn review_token(old: &Option<Value>, current: &Value) -> Result<String> {
     Ok(hash(&serde_json::to_vec(&(old, current))?))
 }
+fn key_ids(row: Option<&Value>) -> BTreeSet<&str> {
+    row.and_then(|r| r["keys"].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter_map(|k| k.split_once(' ').map(|(_, fp)| fp))
+        .collect()
+}
 pub fn diff(before: &Value, after: &Value) -> Vec<Value> {
     let mut out = vec![];
     for key in ["listeners", "uid_zero", "permission_review", "unreadable"] {
@@ -42,8 +50,21 @@ pub fn diff(before: &Value, after: &Value) -> Vec<Value> {
                 }
                 _ => continue,
             };
-            out.push(json!({"type":if path.ends_with("/authorized_keys"){"ssh_key"}else if path=="/etc/passwd"||path=="/etc/group"||path.contains("/sudoers"){"identity"}else{"file"},"target":path,"change":change,
-            "before":a.get(path),"after":b.get(path)}));
+            let mut entry = json!({"type":if path.ends_with("/authorized_keys"){"ssh_key"}else if path=="/etc/passwd"||path=="/etc/group"||path.contains("/sudoers"){"identity"}else{"file"},"target":path,"change":change,
+            "before":a.get(path),"after":b.get(path)});
+            if path.ends_with("/authorized_keys")
+                && change != "unreadable"
+                && [a.get(path), b.get(path)]
+                    .into_iter()
+                    .flatten()
+                    .all(|v| v["keys"].is_array())
+            {
+                let old = key_ids(a.get(path));
+                let new = key_ids(b.get(path));
+                entry["keys_added"] = json!(new.difference(&old).collect::<Vec<_>>());
+                entry["keys_removed"] = json!(old.difference(&new).collect::<Vec<_>>());
+            }
+            out.push(entry);
         }
     }
     out
@@ -58,6 +79,18 @@ pub fn keys(current: &Value) -> Value {
         }
     }
     json!({"authorized_keys":rows,"permissions":current["permission_review"],"unreadable":current["unreadable"]})
+}
+pub fn key_review(db: &Db) -> Result<Value> {
+    let current = host::inventory(None);
+    let mut result = keys(&current);
+    if let Some(baseline) = db.get::<Value>("baseline")? {
+        let changes = diff(&baseline, &current)
+            .into_iter()
+            .filter(|v| v["type"] == "ssh_key")
+            .collect::<Vec<_>>();
+        result["changes"] = json!(changes);
+    }
+    Ok(result)
 }
 pub fn baseline(
     db: &Db,
@@ -119,7 +152,21 @@ pub fn scan(db: &Db) -> Result<()> {
                     subject,
                     detail,
                 )?,
-                "uid_zero" | "ssh_key" | "identity" | "permission_review" => p
+                "ssh_key" => {
+                    let note = if let (Some(added), Some(removed)) =
+                        (row["keys_added"].as_array(), row["keys_removed"].as_array())
+                    {
+                        format!(
+                            "{detail} · 新增 {} 枚指纹，移除 {} 枚 · 13 核对授权文件",
+                            added.len(),
+                            removed.len()
+                        )
+                    } else {
+                        format!("{detail} · 无法比对指纹，13 核对授权文件")
+                    };
+                    p.defense.identity.emit(db, 4, "identity", subject, &note)?;
+                }
+                "uid_zero" | "identity" | "permission_review" => p
                     .defense
                     .identity
                     .emit(db, 4, "identity", subject, detail)?,
@@ -156,6 +203,19 @@ pub fn scan(db: &Db) -> Result<()> {
         db.set("last-full", &t)?;
     }
     db.set("last-inventory", &t)
+}
+#[test]
+fn fingerprint_deltas_exclude_unreadable_files() {
+    let before = json!({"files":{"/home/lab/.ssh/authorized_keys":{"sha256":"old","keys":["ssh-ed25519 SHA256:one","ssh-rsa SHA256:both"]}}});
+    let after = json!({"files":{"/home/lab/.ssh/authorized_keys":{"sha256":"new","keys":["ssh-rsa SHA256:both","ssh-ed25519 SHA256:two"]}}});
+    let d = diff(&before, &after);
+    assert_eq!(d[0]["keys_added"], json!(["SHA256:two"]));
+    assert_eq!(d[0]["keys_removed"], json!(["SHA256:one"]));
+    let missing = json!({"files":{},"unreadable":{"/home/lab/.ssh/authorized_keys":"error"}});
+    let x = diff(&before, &missing);
+    let key = x.iter().find(|v| v["type"] == "ssh_key").unwrap();
+    assert_eq!(key["change"], "unreadable");
+    assert!(key["keys_removed"].is_null());
 }
 #[test]
 fn inventory_delta_and_review_token() -> Result<()> {

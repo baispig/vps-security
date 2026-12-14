@@ -51,6 +51,7 @@ impl View {
         let mut data = data;
         if data["configured"] == true {
             data["journal_active"] = json!(defense::journal_active());
+            data["ssh_logging"] = ssh_auth::logging();
         }
         if !fallback.is_empty()
             && let Ok(Some(p)) = db.get::<policy::Pending>("pending")
@@ -227,6 +228,7 @@ impl Console<'_> {
             } else {
                 self.tr("异常", "off")
             };
+            let coverage = ui::coverage(v, en);
             let drops = &v["drops_since_reload"];
             let logs = &v["observed_since_reload"];
             if compact {
@@ -238,9 +240,9 @@ impl Console<'_> {
                     v["generation"]
                 ));
                 lines.push(if en {
-                    format!("Auto {guard} · Listener {journal}")
+                    format!("Auto {guard} · Log {journal} · Key {coverage}")
                 } else {
-                    format!("自动封禁 {guard} · 日志 {journal}")
+                    format!("自动封禁 {guard} 日志{journal} 公钥{coverage}")
                 });
                 lines.push(if en {
                     format!("Fail UTC {failed} · Auto {automatic} · Perm {permanent}")
@@ -262,9 +264,9 @@ impl Console<'_> {
                     self.tr("上次深检", "Last check")
                 ));
                 lines.push(if en {
-                    format!("Auto-ban {guard} · Journal {journal} · Rate {} · Harden {} · Heal {} · Notify {}",flag("rate"),flag("harden"),flag("heal"),flag("telegram"))
+                    format!("Auto-ban {guard} · Journal {journal} · Key {coverage} · Rate {} · Harden {} · Heal {} · Notify {}",flag("rate"),flag("harden"),flag("heal"),flag("telegram"))
                 } else {
-                    format!("自动封禁 {guard}  日志监听 {journal}  限速 {}  加固 {}  自愈 {}  通知 {}",flag("rate"),flag("harden"),flag("heal"),flag("telegram"))
+                    format!("自动封禁 {guard}  日志监听 {journal}  公钥日志{coverage}  限速 {}  加固 {}  自愈 {}  通知 {}",flag("rate"),flag("harden"),flag("heal"),flag("telegram"))
                 });
                 lines.push(if en {
                     format!("Fail today UTC {failed} · Auto {automatic} incl. {permanent} permanent · Feeds {feeds} err {fails} · {services}")
@@ -352,6 +354,12 @@ impl Console<'_> {
                 self.tr("待审高危", "Open high+"),
                 self.tr("查看事件中心", "Open incidents")
             )
+        } else if v["ssh_logging"]["publickey"] == "partial" {
+            self.tr(
+                "公钥失败可能漏记 · 12 增强日志",
+                "Missed key failures possible · 12 Logging",
+            )
+            .into()
         } else if v["feed_count"] == 0 {
             self.tr("离线策略 · 24 启用默认来源", "Offline · 24 Enable feeds")
                 .into()

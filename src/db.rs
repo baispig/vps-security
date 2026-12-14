@@ -98,10 +98,8 @@ impl Db {
             "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA journal_size_limit=4194304;
  PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF;",
         )?;
-        if version == 5 {
-            return Ok(Self(c));
-        }
-        c.execute_batch("BEGIN IMMEDIATE;
+        if version == 0 {
+            c.execute_batch("BEGIN IMMEDIATE;
  CREATE TABLE IF NOT EXISTS allowed(family INTEGER,lo BLOB,hi BLOB,PRIMARY KEY(family,lo)) WITHOUT ROWID;
  CREATE TABLE IF NOT EXISTS penalties(origin TEXT,at INTEGER);
  CREATE INDEX IF NOT EXISTS penalties_key ON penalties(origin,at);
@@ -121,6 +119,15 @@ impl Db {
  CREATE INDEX IF NOT EXISTS incident_open ON incidents(closed,level,at);
  CREATE TABLE IF NOT EXISTS queue(key TEXT PRIMARY KEY,body TEXT,created INTEGER,due INTEGER,attempt INTEGER);
  PRAGMA application_id=0x56505335; PRAGMA user_version=5; COMMIT;")?;
+        }
+        // Session evidence and the journal cursor share one SQLite transaction.
+        c.execute_batch("
+ CREATE TABLE IF NOT EXISTS ssh_pending(session TEXT PRIMARY KEY,at INTEGER NOT NULL,invalid INTEGER NOT NULL);
+ CREATE INDEX IF NOT EXISTS ssh_pending_at ON ssh_pending(at);
+ CREATE TABLE IF NOT EXISTS ssh_daily(day TEXT,signal TEXT,n INTEGER NOT NULL,PRIMARY KEY(day,signal)) WITHOUT ROWID;
+ CREATE TABLE IF NOT EXISTS ssh_detail(id INTEGER PRIMARY KEY REFERENCES events(id) ON DELETE CASCADE,
+    method TEXT NOT NULL,invalid INTEGER NOT NULL,account TEXT,fingerprint TEXT);
+ CREATE INDEX IF NOT EXISTS ssh_keys ON ssh_detail(account,fingerprint) WHERE fingerprint IS NOT NULL;")?;
         Ok(Self(c))
     }
     pub fn get<T: DeserializeOwned>(&self, k: &str) -> Result<Option<T>> {
@@ -293,7 +300,7 @@ impl Db {
             self.0.execute_batch(
                 "DELETE FROM kv WHERE key IN ('active','generation','head','mirror','dirty','receipt','sysctl-intent','counters','previous','cursor','last-repair','last-check','next-refresh','feed-retries','prefetched');
                  DELETE FROM kv WHERE key IN ('baseline','inventory-cache','drift-key','last-health','last-feeds','feed-deltas','auth-backup');
-                 DELETE FROM bans; DELETE FROM allowed; DELETE FROM penalties; DELETE FROM queue;"
+                 DELETE FROM ssh_pending; DELETE FROM bans; DELETE FROM allowed; DELETE FROM penalties; DELETE FROM queue;"
             )?;
             Ok(())
         })
@@ -468,6 +475,12 @@ impl Db {
         self.0.execute(
             "DELETE FROM cursors WHERE at<? OR rowid <= (SELECT max(rowid)-50000 FROM cursors)",
             [now() - 86400],
+        )?;
+        self.0
+            .execute("DELETE FROM ssh_pending WHERE at<?", [now() - 600])?;
+        self.0.execute(
+            "DELETE FROM ssh_daily WHERE day<?",
+            [monitor::day(now() - 30 * 86400)],
         )?;
         self.0.execute("DELETE FROM bans WHERE until<=?", [now()])?;
         self.0

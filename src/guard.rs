@@ -1,23 +1,7 @@
 use crate::*;
-use regex::Regex;
 use rusqlite::params;
 use std::io::{BufRead, BufReader};
 use std::process::Stdio;
-use std::sync::LazyLock;
-static MESSAGE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(Failed|Accepted) (?:password|publickey|keyboard-interactive(?:/pam)?|none|hostbased) for (?:invalid user )?.* from ([0-9a-fA-F.:]+) port [0-9]{1,5}(?: |$)").unwrap()
-});
-
-fn login(v: &Value) -> Option<(bool, IpAddr)> {
-    if v["_UID"] != "0" || !matches!(v["_COMM"].as_str()?, "sshd" | "sshd-session" | "sshd-auth") {
-        return None;
-    }
-    let caps = MESSAGE.captures(v["MESSAGE"].as_str()?)?;
-    Some((
-        &caps[1] == "Accepted",
-        caps[2].parse::<IpAddr>().ok()?.to_canonical(),
-    ))
-}
 pub fn change(db: &Db, b: &Ban) -> Result<()> {
     if db.has("dirty")? {
         firewall::reconcile(&db.bans()?)?;
@@ -112,7 +96,7 @@ pub fn manual(db: &Db, kind: &str, ip: IpAddr, ttl: Option<i64>, preview: bool) 
     )
 }
 fn process(db: &Db, v: Value) -> Result<()> {
-    let Some((success, ip)) = login(&v) else {
+    let Some(message) = ssh_log::parse(&v) else {
         return Ok(());
     };
     let stamp = v["__REALTIME_TIMESTAMP"]
@@ -121,7 +105,7 @@ fn process(db: &Db, v: Value) -> Result<()> {
         .parse::<i64>()?
         / 1000000;
     let cursor = v["__CURSOR"].as_str().context("journal cursor")?;
-    let day = day(stamp);
+    let ip = message.ip;
     // Keep the cursor unadvanced during a policy switch. The journal buffers
     // subsequent events until the effective policy is known.
     let _l = loop {
@@ -138,17 +122,21 @@ fn process(db: &Db, v: Value) -> Result<()> {
     let policy = db.head()?.policy;
     let p = &policy;
     let key = p.scope(ip).to_string();
-    let first = success && incidents::last_success(db, &key)?.is_none();
-    let fresh=db.tx(||{
- if db.0.execute("INSERT OR IGNORE INTO cursors VALUES(?,?)",params![cursor,stamp])?==0{return Ok(false)}
- db.set("cursor",cursor)?;
- db.event(stamp,if success{"accepted"}else{"failed"},&p.scope(ip).to_string(),0)?;
- incidents::emit(db,1,if success{"accepted"}else{"failed"},&key,if success{"SSH 认证成功"}else{"SSH 认证失败"})?;
- db.0.execute("INSERT INTO days VALUES(?,0,0,?,?,NULL) ON CONFLICT(day) DO UPDATE SET failed=failed+excluded.failed,accepted=accepted+excluded.accepted",params![day,!success,success])?;
- Ok(true)})?;
-    if !fresh {
+    let first = message.accepted && incidents::last_success(db, &key)?.is_none();
+    let verdict = db.tx(|| {
+        if db.0.execute(
+            "INSERT OR IGNORE INTO cursors VALUES(?,?)",
+            params![cursor, stamp],
+        )? == 0
+        {
+            return Ok(None);
+        }
+        db.set("cursor", cursor)?;
+        message.record(db, p, &key, &v, stamp)
+    })?;
+    let Some(success) = verdict else {
         return Ok(());
-    }
+    };
     if success {
         return defense::success(db, p, &key, first, stamp);
     }
@@ -168,7 +156,7 @@ pub fn listen(db: &Db) -> Result<()> {
         "--no-tail",
         "-o",
         "json",
-        "--output-fields=_COMM,_UID,MESSAGE",
+        "--output-fields=_COMM,_UID,_PID,_BOOT_ID,MESSAGE",
     ]);
     if let Some(cursor) = db.get::<String>("cursor")? {
         cmd.arg(format!("--after-cursor={cursor}"));
@@ -229,6 +217,38 @@ pub fn test_journal_bans() -> Result<()> {
     if monitor::day(at) == monitor::day(now()) {
         assert_eq!(db.today_failed()?, 5);
     }
+    // The same thresholds apply to completed key-only failures, but not to
+    // probes, successful fallback, repeated offers or duplicate journal rows.
+    let key_ip = "192.0.2.9".parse::<IpAddr>()?;
+    let key_row = |pid: u32, seq: u32, text: &str| {
+        json!({"_UID":"0","_COMM":"sshd-session","_PID":pid.to_string(),"_BOOT_ID":"abcdef1234567890abcdef1234567890",
+        "MESSAGE":text,"__REALTIME_TIMESTAMP":(at*1_000_000).to_string(),"__CURSOR":format!("key-{pid}-{seq}")})
+    };
+    for pid in 1..=6 {
+        for seq in 1..=3 {
+            process(
+                &db,
+                key_row(
+                    pid,
+                    seq,
+                    "Failed publickey for test from 192.0.2.9 port 2345 ssh2",
+                ),
+            )?;
+        }
+        assert!(db.auto_scope(key_ip)?.is_none());
+        let line = if pid == 5 {
+            "Accepted publickey for test from 192.0.2.9 port 2345 ssh2"
+        } else {
+            "Connection closed by authenticating user test 192.0.2.9 port 2345 [preauth]"
+        };
+        for _ in 0..2 {
+            process(&db, key_row(pid, 4, line))?;
+        }
+    }
+    assert_eq!(db.auto_scope(key_ip)?, Some(IpNet::from(key_ip)));
+    assert_eq!(db.count("failed", "192.0.2.9/32", 0)?, 5);
+    assert!(firewall::timed_matches(&db.bans()?)?);
+    manual(&db, "auto", key_ip, None, false)?;
     defense::configured(&mut state.policy, "pause", "")?;
     firewall::apply(&mut state, &db.bans()?)?;
     db.save(&state, false, true)?;
@@ -258,12 +278,15 @@ mod tests {
     #[test]
     fn parse() {
         let mut v = json!({"_UID":"0","_COMM":"sshd-session","MESSAGE":"Failed password for invalid user fake from 2001:db8::8 port 1111 ssh2"});
-        assert_eq!(login(&v), Some((false, "2001:db8::8".parse().unwrap())));
+        assert_eq!(
+            ssh_log::parse(&v).unwrap().ip,
+            "2001:db8::8".parse::<IpAddr>().unwrap()
+        );
         v["_UID"] = json!("1000");
-        assert!(login(&v).is_none());
+        assert!(ssh_log::parse(&v).is_none());
         v["_UID"] = json!("0");
         v["_COMM"] = json!("logger");
-        assert!(login(&v).is_none());
+        assert!(ssh_log::parse(&v).is_none());
     }
     #[test]
     fn threshold() -> Result<()> {

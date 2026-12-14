@@ -14,6 +14,17 @@ ssh -o ControlMaster=no -o ControlPath=none user@host
 
 在新连接粘贴安装器给出的确认命令，或在新连接打开菜单，输入 `C` 并核对变更。随后运行 `sudo vps-security health`。重复运行相同安装器可重新显示待确认信息，不会延长期限。若提示恢复服务不可用，检查 `vps-security-recovery.path` 和 `vps-security-recovery.service` 的日志。
 
+## 公钥被拒绝但失败数没有增加
+
+运行 `sudo vps-security defense` 和 `sudo vps-security logins`，按下面的顺序排查。
+
+1. **日志监听异常**　检查 `sudo systemctl status vps-security-journal.service`。有待确认变更时先确认或撤销，日志在这段时间排队。
+2. **日志范围为部分**　用公钥登录的管理员可通过 **12 → 6** 开启详细日志。配置已详细但仍缺记录时，检查 **12** 显示的当前会话、系统的 `Match` 配置以及 journal 是否限流。
+3. **公钥拒绝数增加，公钥失败数不变**　查看该连接是否最终成功、完成部分多因素认证或缺失结束记录。单独的断开不足以判断密钥失败。
+4. **有失败但没有封禁**　检查 **10** 的阈值、观察模式、暂停状态和来源豁免。登记管理地址的失败也会统计。不要用自己的管理出口反复试错来验证封禁。
+
+[查看完整计数规则和回滚方法](protection.md#公钥登录防护)
+
 ## 显示已安装，防护未启用
 
 1. 确认系统时间、DNS、HTTPS 出站和 CA。查看 `sudo vps-security --json status` 的 `source_errors`、`retry`、`prefetched` 字段。

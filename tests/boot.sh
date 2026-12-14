@@ -4,6 +4,7 @@ set -euo pipefail
 [[ $EUID != 0 ]] || { echo "Run as an ordinary user"; exit 1; }
 bin=$(realpath "$1")
 menu_script=$(realpath "$(dirname "$0")/menu_ssh.py")
+key_script=$(realpath "$(dirname "$0")/ssh_keys.sh")
 runtime_script=$(realpath "$(dirname "$0")/runtime.sh")
 installer=$(realpath "$(dirname "$0")/../scripts/install.sh")
 distro=$2
@@ -257,7 +258,7 @@ sudo systemctl start vps-security-monitor
 /usr/local/sbin/vps-security --json status | grep '"expired":false'
 GUEST
 if [[ $distro == ubuntu || $distro == debian ]];then
-  for setting in keys no-root restore reset;do
+  for setting in keys verbose log-default no-root restore reset;do
     guest "bash -se -- $setting" <<'GUEST'
 set -euo pipefail
 v(){ sudo --preserve-env=SSH_CONNECTION /usr/local/sbin/vps-security --json "$@"; }
@@ -270,7 +271,24 @@ GUEST
     # shellcheck disable=SC2016
     guest 'sudo --preserve-env=SSH_CONNECTION /usr/local/sbin/vps-security --json confirm "$(cat auth-code)"'
     case "$setting" in
-      keys) guest 'sudo sshd -T' | grep '^authenticationmethods publickey$';;
+      keys)
+        guest 'sudo sshd -T' | grep '^authenticationmethods publickey$'
+        if [[ $distro == ubuntu && $arch == x86_64 ]];then
+          guest 'sudo --preserve-env=SSH_CONNECTION python3 menu_ssh.py verbose'
+          guest 'sudo sshd -T' | grep '^loglevel INFO$'
+        fi
+        ;;
+      verbose)
+        guest 'sudo sshd -T' | grep '^loglevel VERBOSE$'
+        if [[ $distro == ubuntu && $arch == x86_64 ]];then
+          guest 'bash -se' <"$key_script"
+        fi
+        ;;
+      log-default)
+        guest 'sudo sshd -T' | grep '^loglevel INFO$'
+        guest 'sudo sshd -T' | grep '^authenticationmethods publickey$'
+        echo 'PASS detailed logging removed without changing key-only authentication'
+        ;;
       no-root) guest 'sudo sshd -T' | grep '^permitrootlogin no$';;
       restore) guest 'sudo grep "^AuthenticationMethods publickey" /etc/ssh/sshd_config.d/00-vps-security-access.conf';;
       reset) guest 'sudo test ! -e /etc/ssh/sshd_config.d/00-vps-security-access.conf';;

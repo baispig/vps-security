@@ -1,15 +1,15 @@
-# VPS Security 5.1
+# VPS Security 5.2
 
 给单台 Linux VPS 用的防护工具。一个 Rust 程序管理 nftables、SSH 防护、在线名单和主机审计。无需管理账号或 Web 端口。
 
-**已装 v5.0.0**　运行 `sudo vps-security update` 升级，已有策略保持原样。再运行 `sudo vps-security menu`，进入 **10 → 1 推荐**，核对变更后确认。v4 及更早版本请单独部署，不直接覆盖。
+**使用公钥登录**　打开 `sudo vps-security menu`，先看 **10 SSH自动防御**。如果提示“公钥记录 部分”，到 **12 → 6** 增强日志。安装时不会自动更改登录方式和日志级别。
 
 ## 一键安装
 
-**下方命令固定安装 [v5.1.0 正式版](https://github.com/baispig/vps-security/releases/tag/v5.1.0)。** 在使用 systemd 的 Linux 主机上打开 Bash，准备好 curl、系统 CA 和 sudo 或 root 权限。**保留当前 SSH 窗口**，并确认自己能打开第二条独立连接。
+**下方命令固定安装 [v5.2.0 正式版](https://github.com/baispig/vps-security/releases/tag/v5.2.0)。** 在使用 systemd 的 Linux 主机上打开 Bash，准备好 curl、系统 CA 和 sudo 或 root 权限。**保留当前 SSH 窗口**，并确认自己能打开第二条独立连接。
 
 ```bash
-(s=$(curl -qfsSL https://github.com/baispig/vps-security/releases/download/v5.1.0/install.sh) && bash -c "$s" --)
+(s=$(curl -qfsSL https://github.com/baispig/vps-security/releases/download/v5.2.0/install.sh) && bash -c "$s" --)
 ```
 
 默认保护本机入站，启用 AS31898 和双栈 Spamhaus DROP。整段 ASN 包含正常用户，公开网站建议[先观察或单独设置入口](docs/install.md)。默认不接管容器转发，不修改 SSH 登录方式。
@@ -30,6 +30,15 @@
 
 [触发条件、例外和排查](docs/protection.md) · [安装选项](docs/install.md)
 
+### 公钥登录怎么保护
+
+1. **看日志覆盖**　运行 `sudo vps-security defense`。`INFO` 可能漏记错误公钥。已暂停自动封禁的主机可选择 **10 → 1** 启用推荐方案。
+2. **增强日志**　用已登记的管理账号通过公钥登录，在 **12 → 6** 预览并应用。保留当前窗口，新建独立 SSH 连接，在 120 秒内确认。**12 → 7** 只撤销本工具的日志配置。
+3. **看结果**　**15 登录记录** 分开显示密码、公钥和其他认证。多把密钥轮流尝试后成功，不累计公钥失败。同一连接有明确的拒绝和认证前结束记录，最多计一次公钥失败。网络断开本身不会触发封禁。
+4. **核对成功登录**　**13 公钥与权限** 对比已审阅的授权文件，**05 事件中心** 查新指纹或基线外指纹。有效私钥被盗仍可能成功登录。管理出口固定时，可用 **14 来源限制** 缩小访问范围。
+
+[公钥日志、指纹告警和适用范围](docs/protection.md#公钥登录防护) · [为何失败数为零](docs/troubleshooting.md#公钥被拒绝但失败数没有增加)
+
 ## 我想做什么
 
 | 目标 | 菜单 | 直接运行 |
@@ -45,6 +54,7 @@
 | 看各入口的丢包和观察计数 | 19 命中统计 | `sudo vps-security status` |
 | 查看高危事件 | 05 事件中心 | `sudo vps-security events --level high --open` |
 | 启用或暂停自动防御 | 10 SSH自动防御 | `sudo vps-security defense` |
+| 查看成功指纹和失败原因 | 15 登录记录 | `sudo vps-security logins` |
 | 核验公钥登录、限制 Root | 12 登录加固、13 公钥与权限 | `sudo vps-security ssh-access` |
 | 找出容器端口遗漏 | 18 容器发现 | `sudo vps-security containers` |
 | 只观察一个来源 | 22 来源与动作 | `sudo vps-security sources AS31898 observe` |
@@ -89,6 +99,6 @@
 - [入口、来源与策略文件](docs/policy.md) 解释优先级、端口映射和预览摘要。
 - [日常操作](docs/operations.md) 涵盖封禁、加固、通知、历史和卸载。
 - [命令与状态](docs/reference.md) 说明核验范围、计数口径、日志与文件。
-- [构建、测试和 CI](docs/development.md) 区分原生架构、发行版容器与整机测试。[版本说明](docs/releases/v5.1.0.md)
+- [构建、测试和 CI](docs/development.md) 区分原生架构、发行版容器与整机测试。[版本说明](docs/releases/v5.2.0.md)
 
 面向 AMD64、ARM64 的 Debian、Ubuntu 和 openSUSE。实际可用性取决于内核、nftables、网络权限和对应平台测试结果。

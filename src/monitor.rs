@@ -23,6 +23,7 @@ pub fn report(db: &Db, d: &str) -> Result<Value> {
     if let Some(body) = stored {
         return Ok(serde_json::from_str(&body)?);
     }
+    v["ssh_signals"] = ssh_log::stats(db, d)?;
     v["assessment"] = host::score(db)?;
     v["active_entries"] = json!(db.bans()?.len());
     Ok(v)

@@ -18,6 +18,7 @@ mod intel;
 mod model;
 mod netlink;
 mod ssh_auth;
+mod ssh_log;
 use db::Db;
 use model::*;
 const ROOT: &str = "/var/lib/vps-security-v5";
@@ -411,9 +412,14 @@ enum Action {
     },
     /// 查看 SSH 授权公钥指纹 / Inspect authorized SSH keys
     Keys,
+    /// 查看分类统计和近期认证 / SSH authentication signals and recent logins
+    Logins {
+        #[arg(long,default_value_t=20,value_parser=clap::value_parser!(i64).range(1..=500))]
+        limit: i64,
+    },
     /// 登录加固 / SSH access settings
     SshAccess {
-        #[arg(default_value = "status",value_parser=["status","keys","no-root","idle","restore","reset"])]
+        #[arg(default_value = "status",value_parser=["status","keys","no-root","idle","verbose","log-default","restore","reset"])]
         action: String,
         minutes: Option<u16>,
         #[arg(long)]
@@ -1095,7 +1101,8 @@ fn execute(db: &Db, act: Action, language: &str) -> Result<Value> {
             digest,
             accept_dshield,
         } => intel::run(db, name, mode, commit, digest, accept_dshield),
-        Keys => Ok(integrity::keys(&host::inventory(None))),
+        Logins { limit } => ssh_log::recent(db, limit),
+        Keys => integrity::key_review(db),
         SshAccess {
             action,
             minutes,
@@ -1137,7 +1144,8 @@ fn execute(db: &Db, act: Action, language: &str) -> Result<Value> {
                 let (_, auto, permanent) = db.ban_counts()?;
                 return Ok(json!({"defense":p.defense,"guard":p.guard,"rate":p.rate,
                 "ssh":p.ssh_port,"ssh_defense":defense::mode(&p),"global_observe":p.observe,
-                "ssh_observe":defense::observed(&p),"journal_active":defense::journal_active(),
+                "ssh_observe":defense::observed(&p),"ssh_logging":ssh_auth::logging(),
+                "ssh_today":ssh_log::stats(db,&day(now()))?,"journal_active":defense::journal_active(),
                 "pending_defense":pending.is_some(),"today_failed_utc":db.today_failed()?,
                 "auto_bans":auto,"permanent_auto":permanent,"ipv6_prefix":p.ipv6_prefix}));
             };

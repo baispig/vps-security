@@ -135,7 +135,7 @@ const GROUPS: [Group; 8] = [
                 Access,
                 "登录加固",
                 "Lock down",
-                "仅公钥 修改密码 空闲 超时 禁止 Root 还原 登录 ssh access password",
+                "密钥 详细日志 verbose 公钥失败 仅公钥 修改密码 空闲 超时 禁止 Root 还原 登录 ssh access password",
             ),
             Item(Keys, "公钥与权限", "Key audit", "指纹 密钥 authorized keys"),
             Item(
@@ -148,7 +148,7 @@ const GROUPS: [Group; 8] = [
                 Logins,
                 "登录记录",
                 "SSH logins",
-                "失败 事件 日志 records events",
+                "失败 成功 公钥 密钥 指纹 日志 records events",
             ),
         ],
     ),

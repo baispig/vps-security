@@ -111,6 +111,8 @@ impl Console<'_> {
                         tr("查看当前封禁", "Active bans"),
                         tr("解除误封", "Unblock an address"),
                         tr("调整限速、自愈和防护等级", "Rate limit and repair presets"),
+                        tr("检查或增强公钥日志 · 12", "Review key logging · 12"),
+                        tr("查看认证记录 · 15", "Recent logins · 15"),
                     ]
                 ));
                 match choice {
@@ -129,6 +131,8 @@ impl Console<'_> {
                     6 => return self.run(Timed, None),
                     7 => return self.run(Unban, None),
                     8 => return self.run(Profile, None),
+                    9 => return self.run(Access, None),
+                    10 => return self.run(Logins, None),
                     _ => {
                         let mut args = vec!["defense".into()];
                         let mut d = self.db.head()?.policy.defense;
@@ -210,12 +214,26 @@ impl Console<'_> {
                         tr("禁止 Root 直接登录", "Deny root"),
                         tr("关闭空闲会话通道", "Session inactivity timeout"),
                         tr("恢复上一次托管设置", "Restore previous settings"),
-                        tr("移除本工具的登录设置", "Remove managed settings")
+                        tr("移除本工具的登录设置", "Remove managed settings"),
+                        tr(
+                            "增强公钥日志 · INFO → VERBOSE",
+                            "Detailed key logs · INFO → VERBOSE"
+                        ),
+                        tr("仅撤销本工具的日志设置", "Remove managed LogLevel only")
                     ]
                 ));
                 let mut args = vec![
                     "ssh-access".into(),
-                    ["keys", "no-root", "idle", "restore", "reset"][n - 1].into(),
+                    [
+                        "keys",
+                        "no-root",
+                        "idle",
+                        "restore",
+                        "reset",
+                        "verbose",
+                        "log-default",
+                    ][n - 1]
+                        .into(),
                 ];
                 if n == 3 {
                     args.push(field!(
