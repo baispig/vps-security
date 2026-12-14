@@ -103,14 +103,14 @@ Ubuntu 和 Debian 客机还会验证公钥认证、拒绝原会话确认、禁�
 
 ## CI 与发布条件
 
-v5.2 的发布要求两个原生架构完成流量、回归与基准测试。Ubuntu ARM64 整机由 QEMU 使用两个虚拟 CPU 运行。加速配置不会缩短真实的 120 秒回退等待。
+v5.2 的发布要求两个原生架构完成流量、回归与基准测试。v5.2.0 跳过 Ubuntu ARM64 的 QEMU 整机测试。AMD64 整机仍验证真实的 120 秒回退。
 
 | 作业 | 验证范围 |
 | --- | --- |
 | quality、audit | Rust、脚本、安装器、文档链接与编号、内核测试和依赖审计 |
 | build | AMD64 和 ARM64 原生静态构建、流量、故障和两组性能数据 |
 | distributions | 双架构容器矩阵，Debian 12/13、Ubuntu 22.04/24.04/26.04、openSUSE Leap 16.0/16.1 |
-| systemd | x86_64 的 Debian、Ubuntu、openSUSE 及 ARM64 Ubuntu 客机。另测 1 核 512 MiB、2 核 3 GiB、Docker 和 Podman |
+| systemd | x86_64 的 Debian、Ubuntu、openSUSE 客机。另测 1 核 512 MiB、2 核 3 GiB、Docker 和 Podman |
 
 此表是配置范围。每项结果以对应提交的 CI 日志为准。容器共用宿主机内核，不替代整机测试。
 

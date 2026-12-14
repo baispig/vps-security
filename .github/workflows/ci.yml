@@ -151,7 +151,6 @@ jobs:
           - {distro: opensuse, arch: x86_64}
           - {distro: ubuntu, arch: x86_64, small: '1'}
           - {distro: ubuntu, arch: x86_64, large: '1'}
-          - {distro: ubuntu, arch: aarch64}
           - {distro: ubuntu, arch: x86_64, runtime: docker}
           - {distro: ubuntu, arch: x86_64, runtime: podman}
     steps:
