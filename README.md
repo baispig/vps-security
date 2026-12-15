@@ -6,7 +6,7 @@
 
 ## 一键安装
 
-**v6.0.0 候选版。下方命令在正式发布后可用。** 需要 Bash、curl、系统 CA、systemd 和 sudo 或 root。新格式独立部署，不迁移既有状态。安装器发现现有程序归属冲突会停止。先保留当前 SSH 窗口并确认有可用的管理控制台。
+**[v6.0.0 正式版](https://github.com/baispig/vps-security/releases/tag/v6.0.0)** 需要 Bash、curl、系统 CA、systemd 和 sudo 或 root。新格式独立部署，不迁移既有状态。安装器发现现有程序归属冲突会停止。先保留当前 SSH 窗口并确认有可用的管理控制台。
 
 ```bash
 (s=$(curl -qfsSL https://github.com/baispig/vps-security/releases/download/v6.0.0/install.sh) && bash -c "$s" --)
