@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Run under tests/boot.sh only. Refuse any machine except the disposable guest.
 set -euo pipefail
-[[ $USER == lab && $(cloud-init query instance_id) == vps-security-500 ]]
+[[ $USER == lab && $(cloud-init query instance_id) == vps-security-600 ]]
 case "$1" in
   docker) pkg=docker.io ;;
   podman) pkg=podman ;;

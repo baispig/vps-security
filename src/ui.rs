@@ -528,8 +528,8 @@ fn defense_card(v: &Value, lang: &str) {
         println!(
             "  ! {}",
             tr(
-                "SSH 日志监听未运行或不可用，检查 01 和 vps-security-journal.service",
-                "Check 01 and vps-security-journal.service. Listener not active or unavailable."
+                "SSH 日志监听未运行或不可用，检查 01 和 vps-security-v6-journal.service",
+                "Check 01 and vps-security-v6-journal.service. Listener not active or unavailable."
             )
         );
     }

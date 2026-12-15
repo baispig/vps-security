@@ -7,7 +7,7 @@ dist=$3
 bundle=$4
 [[ -s $bundle && $(wc -c < "$bundle") -le 65536 ]]
 proof=$(base64 -w0 < "$bundle")
-[[ $tag =~ ^v5\.[0-9]+\.[0-9]+(-rc\.[1-9][0-9]*)?$ && $commit =~ ^[0-9a-f]{40}$ ]]
+[[ $tag =~ ^v6\.[0-9]+\.[0-9]+(-rc\.[1-9][0-9]*)?$ && $commit =~ ^[0-9a-f]{40}$ ]]
 for arch in x86_64 aarch64; do test -s "$dist/vps-security-$arch-linux-musl"; done
 x=$(sha256sum <"$dist/vps-security-x86_64-linux-musl")
 arm=$(sha256sum <"$dist/vps-security-aarch64-linux-musl")

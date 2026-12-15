@@ -19,11 +19,12 @@ mod model;
 mod netlink;
 mod ssh_auth;
 mod ssh_log;
+mod web;
 use db::Db;
 use model::*;
-const ROOT: &str = "/var/lib/vps-security-v5";
-const TOKEN: &str = "/etc/vps-security-v5/telegram.json";
-const SYSCTL: &str = "/etc/sysctl.d/94-vps-security-v5.conf";
+const ROOT: &str = "/var/lib/vps-security-v6";
+const TOKEN: &str = "/etc/vps-security-v6/telegram.json";
+const SYSCTL: &str = "/etc/sysctl.d/94-vps-security-v6.conf";
 fn now() -> i64 {
     time::OffsetDateTime::now_utc().unix_timestamp()
 }
@@ -97,7 +98,7 @@ mod kernel_tests {
                 until: now() + 60,
             };
             firewall::timed(&b, false)?;
-            let data = capture("nft", &["list", "table", "inet", "vps_guard5"]).unwrap();
+            let data = capture("nft", &["list", "table", "inet", "vps_guard6"]).unwrap();
             assert!(data.contains(addr), "{data}");
             assert_eq!(firewall::status(&s)?, "enforce");
             b.until += 300;
@@ -152,8 +153,8 @@ mod kernel_tests {
             let scope = s.policy.scope(ip);
             for _ in 0..4 {
                 db.event(at, "failed", &scope.to_string(), 0)?;
+                assert!(defense::detect(&db, &s.policy, ip, at)?.is_none());
             }
-            assert!(defense::detect(&db, &s.policy, ip, at)?.is_none());
             db.event(at, "failed", &scope.to_string(), 0)?;
             let ban = defense::detect(&db, &s.policy, ip, at)?
                 .context("missing SSH ban")?
@@ -205,6 +206,17 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Action {
+    /// 私有 Web 控制台，由 SSH 转发访问 / Private, temporary console
+    Web {
+        /// Local browser port on the administrator's computer
+        #[arg(long,default_value_t=18769,value_parser=clap::value_parser!(u16).range(1024..))]
+        port: u16,
+        /// Permit previewed temporary IP changes from a verified SSH session
+        #[arg(long)]
+        manage: bool,
+    },
+    #[command(hide = true)]
+    WebWorker { port: u16 },
     /// 安装程序及 systemd 服务 / Install services
     Install {
         #[arg(long, hide = true)]
@@ -212,7 +224,7 @@ enum Action {
     },
     /// 首次启用防护 / Initialize protection
     Init {
-        #[arg(long, default_value = "host")]
+        #[arg(long, default_value = "ssh")]
         mode: String,
         #[arg(long)]
         offline: bool,
@@ -288,7 +300,7 @@ enum Action {
     },
     /// 设置容器覆盖范围，默认预览，--commit 生效
     Scope {
-        #[arg(value_parser=["host","docker","podman","auto"])]
+        #[arg(value_parser=["ssh","host","docker","podman","auto"])]
         mode: String,
         #[arg(long, value_delimiter = ',')]
         ports: Vec<u16>,
@@ -513,7 +525,7 @@ enum Action {
     Telegram { action: String },
     /// 打开交互菜单 / Open dashboard
     Menu,
-    /// 免登录检查或升级稳定版 / Update to stable v5
+    /// 免登录检查或升级稳定版 / Update to stable v6
     Update {
         version: Option<String>,
         #[arg(long, help = "只检查是否有更新")]
@@ -625,7 +637,7 @@ fn policy_change(
     policy::stage(db, state, base, false, safe)
 }
 fn summary(db: &Db) -> Result<Value> {
-    let pending = db.get::<policy::Pending>("pending")?;
+    let pending = policy::pending_summary(db)?;
     let h = if let Some(p) = &pending {
         db::Head::from_state(&p.next)
     } else if db.has("active")? {
@@ -687,14 +699,14 @@ fn summary(db: &Db) -> Result<Value> {
     let mut view = json!({"configured":true,"firewall":firewall,"sampled_at":now(),"boot_id":policy::boot()?,
     "confirmation_code":pending.as_ref().map(|p|&p.confirmation),"pending_until":pending.as_ref().map(|p|p.deadline),"confirmed_generation":db.generation()?,"ssh_move":pending.as_ref().and_then(|p|p.ssh_move.as_ref()),
     "generation":h.generation,"mode":s.mode,"profile":s.profile,"guard":s.guard,"rate":s.rate,"harden":s.harden,"heal":s.heal,"ssh":s.ssh_port,
-    "ssh_defense":defense::mode(s),"today_failed_utc":db.today_failed()?,
+    "ssh_pipeline":guard::status(db)?, "ssh_defense":defense::mode(s),"today_failed_utc":db.today_failed()?,
     "auto_bans":auto_bans,"permanent_auto":permanent_auto,"active_entries":active_entries,"drops_since_reload":drops,"observed_since_reload":obs,
     "feed_count":h.feeds,"stale_count":h.stale,"telegram":Path::new(TOKEN).exists(),"last_deep_check":last,"verification":verification,
     "ports":s.ports,"entry_count":s.services.len(),"entry_counters":counts,"sources":s.sources(),"retry":feeds::soonest(db)?,"source_errors":feeds::retries(db)?,
     "next_refresh":db.get::<i64>("next-refresh")?,
     "receipt":db.get::<Value>("receipt")?});
     if pending.is_some() {
-        view["phase"] = json!("candidate; SSH decisions queued until confirmation")
+        view["phase"] = json!("candidate; collecting events, affected actions on hold")
     }
     view["source_hits"] = source_hits;
     view["watch_sources"] = json!(s.watch_sources);
@@ -715,7 +727,7 @@ fn diagnose(db: &Db, ip: IpAddr, entry: ingress::Entry, compare: bool) -> Result
     let s = if let Some(p) = candidate {
         p.next
     } else {
-        db.state()?
+        db.for_ip(ip)?
     };
     let bans = db.bans()?;
     // Both listeners share the new SSH path while the move is pending.
@@ -762,7 +774,12 @@ fn diagnose(db: &Db, ip: IpAddr, entry: ingress::Entry, compare: bool) -> Result
         }));
         result["comparison"] = Value::Array(entries.into_iter().map(explain).collect());
     }
-    let actual = firewall::status(&s);
+    let actual = if pending {
+        firewall::status(&s)
+    } else {
+        firewall::ip_status(&s, ip)
+    };
+    result["verification_scope"] = json!(if pending { "full" } else { "address" });
     let ok = matches!(&actual, Ok("observe" | "enforce"))
         && firewall::timed_matches(&bans).unwrap_or(false)
         && !db.has("dirty")?
@@ -785,6 +802,11 @@ fn diagnose(db: &Db, ip: IpAddr, entry: ingress::Entry, compare: bool) -> Result
 fn execute(db: &Db, act: Action, language: &str) -> Result<Value> {
     use Action::*;
     match act {
+        Web { port, manage } => {
+            web::serve(db, port, manage)?;
+            Ok(Value::Null)
+        }
+        WebWorker { .. } => unreachable!(),
         Install { from_digest } => service::install(db, false, from_digest.as_deref()),
         Rollback => service::install(db, true, None),
         Update { version, check } => update::run(db, version.as_deref(), check),
@@ -802,7 +824,7 @@ fn execute(db: &Db, act: Action, language: &str) -> Result<Value> {
             ssh_port,
         } => {
             ensure!(
-                db.get::<State>("active")?.is_none(),
+                db.active()?.is_none(),
                 "already initialized; use apply or profile"
             );
             mode = detect_mode(&mode);
@@ -814,7 +836,7 @@ fn execute(db: &Db, act: Action, language: &str) -> Result<Value> {
                 guard: !no_auto_ban,
                 ..defense::fresh()
             };
-            if p.mode != "host" {
+            if !matches!(p.mode.as_str(), "host" | "ssh") {
                 p.ports = vec![80, 443];
             }
             if offline {
@@ -826,7 +848,20 @@ fn execute(db: &Db, act: Action, language: &str) -> Result<Value> {
                 p.ssh_port = port;
             }
             if let Some(n) = ssh_port {
+                ensure!(
+                    peer().is_none_or(|(_, port)| port == n),
+                    "指定 SSH 端口与当前连接不符，请从目标入口登录"
+                );
                 p.ssh_port = n;
+            }
+            if p.mode == "ssh" {
+                if p.asns.contains(&31898) {
+                    p.watch_sources.push("AS31898".into());
+                }
+                if peer().is_none() && ssh_port.is_none() {
+                    p.observe = true;
+                    eprintln!("未识别实际 SSH 端口，暂时只观察。请通过管理连接核实受管入口。");
+                }
             }
             policy_change(db, None, p, true, safe, false, None)
         }
@@ -852,7 +887,7 @@ fn execute(db: &Db, act: Action, language: &str) -> Result<Value> {
             digest,
         } => {
             let (mut p, base) = config::load(&file)?;
-            let old = db.get::<State>("active")?;
+            let old = db.active()?;
             ensure!(
                 old.as_ref().map_or(0, |s| s.generation) == base,
                 "stale plan; export and review again"
@@ -926,7 +961,7 @@ fn execute(db: &Db, act: Action, language: &str) -> Result<Value> {
             p.mode = detect_mode(&mode);
             p.ports = if !ports.is_empty() {
                 ports
-            } else if p.mode == "host" {
+            } else if matches!(p.mode.as_str(), "host" | "ssh") {
                 vec![]
             } else if p.ports.is_empty() {
                 vec![80, 443]
@@ -938,6 +973,9 @@ fn execute(db: &Db, act: Action, language: &str) -> Result<Value> {
         Online { commit, digest } => {
             let old = db.state()?;
             let mut p = old.policy.clone();
+            if p.mode == "ssh" && !p.asns.contains(&31898) {
+                p.watch_sources.push("AS31898".into());
+            }
             p.asns.push(31898);
             p.drop_feed = true;
             p.disabled_drop.clear();
@@ -952,6 +990,20 @@ fn execute(db: &Db, act: Action, language: &str) -> Result<Value> {
             preview,
             digest,
         } => {
+            if entry.is_none()
+                && cidr.len() == 1
+                && let Some(doc) = policy::point_edit(
+                    db,
+                    &kind,
+                    &op,
+                    net(&cidr[0])?,
+                    preview,
+                    safe,
+                    digest.as_deref(),
+                )?
+            {
+                return Ok(doc);
+            }
             let old = db.state()?;
             let mut p = old.policy.clone();
             let (allow, block) = if let Some(key) = entry {
@@ -1212,8 +1264,23 @@ fn execute(db: &Db, act: Action, language: &str) -> Result<Value> {
             }
             edit_policy(db, old, p, commit, false, digest)
         }
-        Status => summary(db),
-        Health { repair } => policy::health(db, repair, false),
+        Status => {
+            let mut s = summary(db)?;
+            if db.has("install-staged")? {
+                s["interrupted_install"] = json!(true);
+            }
+            Ok(s)
+        }
+        Health { repair } => {
+            if db.has("install-staged")? {
+                ensure!(
+                    repair,
+                    "安装未完成，请运行 health --repair 或重新运行安装程序"
+                );
+                service::recover_install(db)?;
+            }
+            policy::health(db, repair, false)
+        }
         Score => host::score(db),
         Audit { record, digest } => host::audit(db, record, digest),
         Baseline {
@@ -1259,14 +1326,14 @@ fn execute(db: &Db, act: Action, language: &str) -> Result<Value> {
                 }
                 fs::DirBuilder::new()
                     .recursive(true)
-                    .create("/run/vps-security-v5")?;
+                    .create("/run/vps-security-v6")?;
                 atomic(
-                    "/run/vps-security-v5/status.json",
+                    "/run/vps-security-v6/status.json",
                     &serde_json::to_vec(&s)?,
                     0o644,
                 )?;
                 fs::set_permissions(
-                    "/run/vps-security-v5/status.json",
+                    "/run/vps-security-v6/status.json",
                     fs::Permissions::from_mode(0o644),
                 )?;
             }
@@ -1278,6 +1345,9 @@ fn execute(db: &Db, act: Action, language: &str) -> Result<Value> {
 fn entry() -> Result<()> {
     let cli = Cli::parse();
     let act = cli.action.unwrap_or(Action::Menu);
+    if let Action::WebWorker { port } = act {
+        return web::worker(port);
+    }
     if let Action::VerifyBuild { tag, commit } = act {
         return update::verify_build(&tag, &commit);
     }
@@ -1285,13 +1355,16 @@ fn entry() -> Result<()> {
         return feeds::worker(&source);
     }
     if matches!(act, Action::Template) {
-        println!("{}", config::export(&defense::fresh(), 0)?);
+        let mut p = defense::fresh();
+        p.mode = "ssh".into();
+        p.watch_sources.push("AS31898".into());
+        println!("{}", config::export(&p, 0)?);
         return Ok(());
     }
     if unsafe { libc::geteuid() } != 0 {
         if matches!(act, Action::Status) {
             let mut summary: Value = serde_json::from_slice(
-                &fs::read("/run/vps-security-v5/status.json").context("no status snapshot yet")?,
+                &fs::read("/run/vps-security-v6/status.json").context("no status snapshot yet")?,
             )?;
             let stale = summary["boot_id"] != policy::boot()?
                 || !summary["sampled_at"]

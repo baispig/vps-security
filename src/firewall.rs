@@ -3,7 +3,7 @@ use std::{
     io::Write,
     process::{Command, Stdio},
 };
-pub const TABLE: &str = "vps_guard5";
+pub const TABLE: &str = "vps_guard6";
 fn submit(data: &str, check: bool) -> Result<()> {
     let mut cmd = Command::new("nft");
     if check {
@@ -39,7 +39,7 @@ fn own() -> Result<()> {
 pub fn remove() -> Result<()> {
     if exists()? {
         own()?;
-        commit("delete table inet vps_guard5\n")?
+        commit("delete table inet vps_guard6\n")?
     }
     Ok(())
 }
@@ -212,14 +212,14 @@ pub fn timed(b: &Ban, exists: bool) -> Result<()> {
     }
     crate::netlink::change(b, exists)
 }
-fn render(s: &State, replace: bool, previous: Option<u16>) -> Result<String> {
+fn definition(s: &State, replace: bool, previous: Option<u16>) -> Result<String> {
     let p = &s.policy;
     s.valid()?;
     let mut t = String::new();
     if replace {
-        t += "delete table inet vps_guard5\n";
+        t += "delete table inet vps_guard6\n";
     }
-    t += "create table inet vps_guard5\ntable inet vps_guard5 {\nchain managed_by_vps_security { }\ncounter dropped { }\ncounter observed { }\n";
+    t += "create table inet vps_guard6\ntable inet vps_guard6 {\nchain managed_by_vps_security { }\ncounter dropped { }\ncounter observed { }\n";
     for v in [4, 6] {
         for name in ["blockip", "allowip"] {
             t += &format!("set {name}{v} {{ type ipv{v}_addr; }}\n");
@@ -363,7 +363,11 @@ fn render(s: &State, replace: bool, previous: Option<u16>) -> Result<String> {
         };
         t += &format!("{} dport {destination} goto svc{i}\n", r.entry.proto())
     }
-    t += "goto sources\n}\n";
+    if p.mode == "ssh" {
+        t += &format!("tcp dport {port} goto sources\n}}\n");
+    } else {
+        t += "goto sources\n}\n";
+    }
     if !p.ports.is_empty() || p.services.iter().any(|r| r.entry.forward) {
         t += "chain forward_guard {\ntype filter hook forward priority -5; policy accept;\nct state established,related return\n";
         for (i, r) in p
@@ -393,8 +397,55 @@ fn render(s: &State, replace: bool, previous: Option<u16>) -> Result<String> {
         }
     }
     t += "}\n";
+    Ok(t)
+}
+fn render(s: &State, replace: bool, previous: Option<u16>) -> Result<String> {
+    let mut t = definition(s, replace, previous)?;
     t += &static_sets(s);
     Ok(t)
+}
+// For first installs there is no live table to replace. Create only the
+// unhooked chains first; attach input/forward in one final transaction after
+// all sets have been filled and independently checked. Never flush a live set.
+fn bootstrap(s: &State, bans: &[Ban], previous: Option<u16>) -> Result<()> {
+    let rules = definition(s, false, previous)?;
+    let (prefix, hooks) = rules
+        .split_once("chain input_guard {")
+        .context("missing input hook")?;
+    commit(&format!("{prefix}}}\n"))?;
+    let activate = || -> Result<()> {
+        for (name, entries) in groups(s) {
+            let nets = members(&name, entries);
+            for v in [4, 6] {
+                for (set, part) in partitions(s, &format!("{name}{v}"), &nets, v) {
+                    let interval = !name.ends_with("ip");
+                    let items = if interval {
+                        ranges(part, v == 4)
+                    } else {
+                        part.iter()
+                            .map(|n| {
+                                let addr = scalar(n.addr());
+                                (addr, addr)
+                            })
+                            .collect::<Vec<_>>()
+                    };
+                    netlink::populate(&set, v == 4, interval, &items)?;
+                }
+            }
+        }
+        own()?;
+        ensure!(
+            consistent_members(|| static_matches(s))?,
+            "inactive set verification failed"
+        );
+        let activation = format!("table inet {TABLE} {{\nchain input_guard {{{hooks}");
+        commit_timed(activation, bans)
+    };
+    if let Err(e) = activate() {
+        remove().context("could not clear incomplete inactive table")?;
+        return Err(e);
+    }
+    Ok(())
 }
 // nft takes relative timeouts. A large ruleset or a slow boot can take
 // seconds even in check mode. Recompute from absolute deadlines before
@@ -441,8 +492,17 @@ pub fn apply_ports(s: &mut State, bans: &[Ban], previous: Option<u16>) -> Result
         own()?;
     }
     s.partitions = layout(s);
-    let data = render(s, active, previous)?;
-    commit_timed(data, bans)?;
+    if !active
+        && s.policy.allow.len()
+            + s.policy.block.len()
+            + s.feeds.values().map(|f| f.nets.len()).sum::<usize>()
+            > PART
+    {
+        bootstrap(s, bans, previous)?;
+    } else {
+        let data = render(s, active, previous)?;
+        commit_timed(data, bans)?;
+    }
     verify_applied_timers(bans)?;
     s.kernel = fingerprint()?;
     Ok(())
@@ -465,6 +525,12 @@ fn valid_scope() -> Result<()> {
     let x = render(&s, false, None)?;
     assert!(!x.contains("hook forward"));
     assert!(!x.contains("flush ruleset"));
+    s.policy.mode = "ssh".into();
+    let ssh = render(&s, false, None)?;
+    assert!(ssh.contains("tcp dport 22 goto sources"));
+    assert!(!ssh.contains("\ngoto sources"));
+    assert!(!ssh.contains("hook forward"));
+    assert!(render(&s, false, Some(2222))?.contains("tcp dport { 2222, 22 } goto sources"));
     s.policy.mode = "docker".into();
     s.policy.ports = vec![443];
     s.policy.profile = "custom".into();
@@ -487,6 +553,30 @@ fn consistent_members(mut read: impl FnMut() -> Result<bool>) -> Result<bool> {
     }
     std::thread::sleep(std::time::Duration::from_millis(25));
     Ok(read()? && read()?)
+}
+// Validate only the address queried by the caller. The monitor continues
+// to audit every member, including entries unrelated to this address.
+pub fn ip_status(s: &State, ip: IpAddr) -> Result<&'static str> {
+    let st = structure(&db::Head::from_state(s))?;
+    if !matches!(st, "observe" | "enforce") {
+        return Ok(st);
+    }
+    let v = if ip.is_ipv4() { 4 } else { 6 };
+    for (name, entries) in groups(s) {
+        let expected = entries.iter().any(|n| {
+            n.contains(&ip)
+                && (name.ends_with('_') || name.ends_with("ip") == (*n == IpNet::from(n.addr())))
+        });
+        let key = format!("{name}{v}");
+        let i = s
+            .partitions
+            .get(&key)
+            .map_or(0, |b| b.partition_point(|a| *a <= ip));
+        if netlink::contains(&physical(&key, i), ip)? != expected {
+            return Ok("static drift");
+        }
+    }
+    Ok(st)
 }
 pub fn status(s: &State) -> Result<&'static str> {
     let head = db::Head::from_state(s);

@@ -76,7 +76,7 @@ impl Console<'_> {
             ),
         )
     }
-    fn confirm(&self, message: &str) -> Result<bool> {
+    pub(super) fn confirm(&self, message: &str) -> Result<bool> {
         Ok(self
             .input(&format!("{message} [y/N]"))?
             .is_some_and(|s| s.eq_ignore_ascii_case("y")))
@@ -329,7 +329,7 @@ impl Console<'_> {
             (p.deadline - now()).max(0)
         );
         if keep {
-            let active = self.db.get::<State>("active")?;
+            let active = self.db.active()?;
             let mut doc = policy::preview(active.as_ref(), &p.next)?;
             if let Some(plan) = &p.ssh_auth {
                 doc["changes"]["ssh_auth"] = plan.changes();
@@ -419,7 +419,12 @@ impl Console<'_> {
                 format!("{}   {scope}", local("auto", self.lang)),
             ));
         }
-        let p = self.db.state()?.policy;
+        let p = if host {
+            self.db.for_ip(ip)?
+        } else {
+            self.db.state()?
+        }
+        .policy;
         let scopes = std::iter::once((None, &p.block))
             .chain(p.services.iter().map(|r| (Some(r.entry), &r.block)));
         for (entry, nets) in scopes {
@@ -617,7 +622,7 @@ impl Console<'_> {
             self.tr("本机 TCP", "Local TCP"),
             self.tr("本机 UDP", "Local UDP"),
         ];
-        if head.mode != "host" {
+        if !matches!(head.mode.as_str(), "host" | "ssh") {
             options.extend([
                 self.tr("转发 TCP", "DNAT TCP"),
                 self.tr("转发 UDP", "DNAT UDP"),
@@ -660,12 +665,16 @@ impl Console<'_> {
                 self.tr("仅本机", "Host only"),
                 "Docker",
                 "Podman",
-                self.tr("自动检测", "Auto-detect")
+                self.tr("自动检测", "Auto-detect"),
+                self.tr(
+                    "仅 SSH，不接管网站或容器",
+                    "SSH only, exclude websites and containers"
+                )
             ]
         ));
-        let mode = detect_mode(["host", "docker", "podman", "auto"][choice - 1]);
+        let mode = detect_mode(["host", "docker", "podman", "auto", "ssh"][choice - 1]);
         let mut args = vec!["scope".into(), mode.clone()];
-        if mode != "host" {
+        if !matches!(mode.as_str(), "host" | "ssh") {
             let defaults = if p.ports.is_empty() {
                 "80,443".into()
             } else {

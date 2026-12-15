@@ -248,6 +248,8 @@ pub fn parse(name: &str, raw: &[u8]) -> Result<Feed> {
         (-3600..=max_age(name)).contains(&(now().saturating_sub(stamp))),
         "stale/future publication date"
     );
+    nets.sort_unstable();
+    nets.dedup();
     Ok(Feed {
         published: stamp,
         fetched: now(),

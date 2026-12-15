@@ -3,10 +3,14 @@
 set -euo pipefail
 APP=$(realpath "$1")
 export APP
-if [[ ${2:-} != private ]]; then
+if [[ $# == 1 ]]; then
+  if [[ ${VPS_BENCH:-0} != 1 ]]; then
+    unshare --net --mount --propagation private bash "$0" "$APP" defaults
+  fi
   exec unshare --net --mount --propagation private bash "$0" "$APP" private
 fi
-unset SSH_CONNECTION
+[[ $2 == private || $2 == defaults ]]
+unset SSH_CONNECTION SSH_CLIENT
 [[ $(readlink /proc/1/ns/net) != "$(readlink /proc/self/ns/net)" ]]
 [[ $(readlink /proc/1/ns/mnt) != "$(readlink /proc/self/ns/mnt)" ]]
 [[ $(ip -o link show | wc -l) == 1 ]]
@@ -17,14 +21,27 @@ mount -t tmpfs tmpfs /etc/sysctl.d
 cd /run
 if [[ ${VPS_BENCH:-0} == 1 ]];then exec python3 "$suite/bench.py";fi
 v(){ "$APP" --json "$@"; }
+if [[ $2 == defaults ]]; then
+  "$APP" template | python3 -c '
+import sys,tomllib
+p=tomllib.loads(sys.stdin.read())
+assert p["schema"] == 6 and p["mode"] == "ssh"
+assert 31898 in p["asns"] and "AS31898" in p["watch_sources"]'
+  # Without an SSH connection or explicit port, observation is the safe fallback.
+  v init --offline
+  v status | grep '"mode":"ssh"' | grep '"firewall":"observe"'
+  v check 192.0.2.17 --port 443 | grep '"policy_action":"outside-scope"'
+  echo "PASS SSH-only template and unconfirmed-port observation"
+  exit 0
+fi
 reject(){ if "$@"; then echo "Unexpected success: $*"; exit 1;fi; }
-root=/var/lib/vps-security-v5
+root=/var/lib/vps-security-v6
 mkdir -m700 "$root"
 touch "$root/foreign"
 reject v status
 test ! -e "$root/state.db"
 rm "$root/foreign"
-python3 -c "import sqlite3; sqlite3.connect('$root/state.db').execute('PRAGMA user_version=5')"
+python3 -c "import sqlite3; sqlite3.connect('$root/state.db').execute('PRAGMA user_version=6')"
 chmod 600 "$root/state.db"
 sum=$(sha256sum "$root/state.db")
 reject v status
@@ -34,15 +51,17 @@ rm "$root/state.db"
 reject v refresh |grep unconfigured
 v refresh --scheduled
 mkdir -m700 "$root/snapshot-1.json"
-reject v init --offline
+reject v init --mode host --offline
 v status | grep '"configured":false'
-if nft list tables |grep vps_guard5;then exit 1;fi
+if nft list tables |grep vps_guard6;then exit 1;fi
 rmdir "$root/snapshot-1.json"
 cat >only-drop.toml <<'POLICY'
-schema=5
+schema=6
 base_generation=0
 profile="light"
+mode="host"
 asns=[]
+watch_sources=[]
 drop_feed=true
 POLICY
 reject v plan only-drop.toml
@@ -53,7 +72,7 @@ v refresh --scheduled
 # scheduler may only prepare data, never arm a remote policy on its own.
 python3 - <<'PY'
 import hashlib,json,sqlite3,time
-with sqlite3.connect('/var/lib/vps-security-v5/state.db') as db:
+with sqlite3.connect('/var/lib/vps-security-v6/state.db') as db:
     def write(k,v):
         raw=json.dumps(v,separators=(',',':'))
         db.execute("INSERT OR REPLACE INTO kv VALUES(?,?,?)",(k,raw,hashlib.sha256(raw.encode()).hexdigest()))
@@ -69,12 +88,12 @@ with sqlite3.connect('/var/lib/vps-security-v5/state.db') as db:
 PY
 v refresh --scheduled
 v status |grep '"prefetched":true' |grep '"configured":false' |grep '"retry":null'
-if nft list tables |grep vps_guard5;then exit 1;fi
-v init --offline
+if nft list tables |grep vps_guard6;then exit 1;fi
+v init --mode host --offline
 v health
 v status |grep '"verification":"verified"'
 python3 "$suite/menu.py"
-# v5. Test the actual commands, including rejected actions and read-only exports.
+# v6. Test the actual commands, including rejected actions and read-only exports.
 v defense limited --commit
 v defense | grep '"permanent_after":null' | grep '"slow":"block"'
 v observe on --commit
@@ -115,7 +134,7 @@ reject v ssh-access keys --commit --digest invalid
 reject v containers docker --protect --commit --digest invalid
 truncate -s 67108865 oversized.toml
 reject v plan oversized.toml
-echo 'PASS v5 defense, event review, private JSON, reviewed baseline, SSH and container safeguards'
+echo 'PASS v6 defense, event review, private JSON, reviewed baseline, SSH and container safeguards'
 v check 198.51.100.9 |grep '"decision":"no-match"'
 v scope docker --ports 8080,8443 --commit
 v check 198.51.100.9 --dnat --port 443 |grep outside-scope
@@ -137,7 +156,7 @@ grep AS31898 online-preview
 sum=$(python3 -c 'import json; print(json.load(open("online-preview"))["policy_digest"])')
 python3 - <<'PY'
 import sqlite3,json,hashlib
-with sqlite3.connect('/var/lib/vps-security-v5/state.db') as db:
+with sqlite3.connect('/var/lib/vps-security-v6/state.db') as db:
     obj=json.loads(db.execute("SELECT val FROM kv WHERE key='feed-AS31898'").fetchone()[0])
     obj['nets']=['11.12.14.0/24']
     raw=json.dumps(obj,separators=(',',':'))
@@ -170,7 +189,7 @@ cmp before after
 v trust 192.0.2.5 --for 15m
 python3 - <<'PY'
 import sqlite3,time
-with sqlite3.connect("/var/lib/vps-security-v5/state.db") as db:
+with sqlite3.connect("/var/lib/vps-security-v6/state.db") as db:
     db.execute("UPDATE bans SET until=? WHERE kind='trust'",(int(time.time())+100,))
 PY
 reject v health
@@ -179,7 +198,7 @@ v health --repair | grep '"ok":true'
 v health
 python3 - <<'PY'
 import sqlite3
-with sqlite3.connect("/var/lib/vps-security-v5/state.db") as db:
+with sqlite3.connect("/var/lib/vps-security-v6/state.db") as db:
     db.execute("DELETE FROM kv WHERE key='head'")
 PY
 reject v health
@@ -188,17 +207,17 @@ reject v ban 192.0.2.11 --for 2h
 v ban 192.0.2.9 --for 2h
 v unban 192.0.2.9 | grep -F '"matching_block":["192.0.2.0/24"]' | grep '"policy_action":"block"'
 v health
-nft flush set inet vps_guard5 block4
+nft flush set inet vps_guard6 block4
 reject v health --repair
 v status |grep '"verification":"fault"'
 v check 192.0.2.9 |grep '"verified":false'
 echo "PASS recovery slots, stale revisions, policy checks, drift, TTL, index recovery and history"
 # A marker with the right name in a foreign table cannot authorize mutations.
-nft delete chain inet vps_guard5 managed_by_vps_security
+nft delete chain inet vps_guard6 managed_by_vps_security
 nft add table inet foreign_table
 nft add chain inet foreign_table managed_by_vps_security
 v status | grep '"firewall":"conflict"'
 reject v health --repair
 reject v ban 192.0.2.89 --for 1h
-if nft list set inet vps_guard5 manual4 | grep -Fq 192.0.2.89; then exit 1; fi
+if nft list set inet vps_guard6 manual4 | grep -Fq 192.0.2.89; then exit 1; fi
 echo 'PASS ownership marker scoped to the correct table'

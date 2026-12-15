@@ -16,6 +16,9 @@ impl Entry {
         if self.udp { "udp" } else { "tcp" }
     }
     pub fn covered(self, p: &Policy) -> bool {
+        if p.mode == "ssh" {
+            return self.ssh(p);
+        }
         !self.forward
             || p.services.iter().any(|r| r.entry == self)
             || (!self.udp && p.ports.contains(&self.port))
@@ -107,7 +110,7 @@ pub fn validate(p: &Policy) -> Result<()> {
     for r in &p.services {
         ensure!(entries.insert(r.entry), "重复入口 {}", r.entry);
         ensure!(
-            !r.entry.forward || p.mode != "host",
+            !r.entry.forward || !matches!(p.mode.as_str(), "host" | "ssh"),
             "请先启用 Docker 或 Podman 转发范围，或移除 {}",
             r.entry
         );
@@ -198,7 +201,14 @@ impl PathPolicy {
     }
 }
 pub fn profiles(p: &Policy) -> Vec<(String, PathPolicy)> {
-    let mut items = vec![("host/default".into(), PathPolicy::compile(p, None, false))];
+    let mut items = vec![(
+        if p.mode == "ssh" {
+            format!("host/tcp/{} (SSH)", p.ssh_port)
+        } else {
+            "host/default".into()
+        },
+        PathPolicy::compile(p, None, false),
+    )];
     if !p.ports.is_empty() {
         items.push((
             "dnat/tcp/default".into(),

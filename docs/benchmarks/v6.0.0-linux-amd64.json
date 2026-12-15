@@ -1,0 +1,141 @@
+{
+  "version": "6.0.0",
+  "build": "local candidate",
+  "sha256": "cc815c6ffea50b3a70dfed24e6287dc917d8836f731aebf26635e9e4318c158d",
+  "platform": "WSL2 Ubuntu 24.04 Linux x86_64 musl, private nftables and tmpfs",
+  "memory": "load_child_peak_kib is the maximum child RSS during preparation and load. Excludes kernel memory and concurrent process sum.",
+  "datasets": [
+    {
+      "add": {
+        "median_ms": 8.79,
+        "p95_ms": 11.41,
+        "p99_ms": 13.68,
+        "samples": 100
+      },
+      "apply_ms": 6518.44,
+      "ban": {
+        "median_ms": 3.96,
+        "p95_ms": 5.09,
+        "p99_ms": 5.53,
+        "samples": 100
+      },
+      "check": {
+        "median_ms": 6.18,
+        "p95_ms": 6.99,
+        "p99_ms": 7.87,
+        "samples": 100
+      },
+      "checks": 1,
+      "child_system_s": 17.127,
+      "child_user_s": 5.595,
+      "concurrent_ban": {
+        "median_ms": 3.65,
+        "p95_ms": 4.48,
+        "p99_ms": 4.87,
+        "samples": 200
+      },
+      "fixture": "dual-stack-cidr-8-services",
+      "load_child_peak_kib": 230952,
+      "monitor": {
+        "median_ms": 1051.49,
+        "p95_ms": 1130.53,
+        "p99_ms": 1130.53,
+        "samples": 3
+      },
+      "monitor_kib": 58336,
+      "plan_ms": 1047.54,
+      "preview": {
+        "median_ms": 4.4,
+        "p95_ms": 4.5,
+        "p99_ms": 4.5,
+        "samples": 4
+      },
+      "remove": {
+        "median_ms": 44.12,
+        "p95_ms": 56.4,
+        "p99_ms": 59.98,
+        "samples": 100
+      },
+      "rules": 1000000,
+      "status": {
+        "median_ms": 4.7,
+        "p95_ms": 5.59,
+        "p99_ms": 6.18,
+        "samples": 100
+      },
+      "unban": {
+        "median_ms": 35.16,
+        "p95_ms": 48.43,
+        "p99_ms": 52.25,
+        "samples": 100
+      },
+      "verified_rules": 1000000
+    },
+    {
+      "add": {
+        "median_ms": 6.3,
+        "p95_ms": 7.71,
+        "p99_ms": 7.94,
+        "samples": 100
+      },
+      "apply_ms": 5119.67,
+      "ban": {
+        "median_ms": 3.59,
+        "p95_ms": 4.26,
+        "p99_ms": 4.8,
+        "samples": 100
+      },
+      "check": {
+        "median_ms": 3.87,
+        "p95_ms": 4.88,
+        "p99_ms": 5.72,
+        "samples": 100
+      },
+      "checks": 1,
+      "child_system_s": 14.269,
+      "child_user_s": 5.508,
+      "concurrent_ban": {
+        "median_ms": 3.66,
+        "p95_ms": 4.44,
+        "p99_ms": 4.94,
+        "samples": 200
+      },
+      "fixture": "ipv6-hosts",
+      "load_child_peak_kib": 238104,
+      "monitor": {
+        "median_ms": 1090.38,
+        "p95_ms": 1100.8,
+        "p99_ms": 1100.8,
+        "samples": 3
+      },
+      "monitor_kib": 58484,
+      "plan_ms": 1152.2,
+      "preview": {
+        "median_ms": 3.95,
+        "p95_ms": 5.01,
+        "p99_ms": 5.01,
+        "samples": 4
+      },
+      "remove": {
+        "median_ms": 38.13,
+        "p95_ms": 52.53,
+        "p99_ms": 60.67,
+        "samples": 100
+      },
+      "rules": 1000000,
+      "status": {
+        "median_ms": 2.81,
+        "p95_ms": 3.56,
+        "p99_ms": 3.99,
+        "samples": 100
+      },
+      "unban": {
+        "median_ms": 33.68,
+        "p95_ms": 47.67,
+        "p99_ms": 55.37,
+        "samples": 100
+      },
+      "verified_rules": 1000000
+    }
+  ]
+}

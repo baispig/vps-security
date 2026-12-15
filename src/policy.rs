@@ -42,9 +42,54 @@ impl Timer {
 }
 fn record(db: &Db, p: &Pending) -> Result<()> {
     db.tx(|| {
+        defense::stage(db, p)?;
+        let compact = Summary {
+            deadline: p.deadline,
+            confirmation: p.confirmation.clone(),
+            ssh_move: p.ssh_move.clone(),
+            next: State {
+                generation: p.next.generation,
+                kernel: p.next.kernel.clone(),
+                policy: p.next.policy.without_lists(),
+                stale: p.next.stale.clone(),
+                feeds: p
+                    .next
+                    .feeds
+                    .iter()
+                    .map(|(k, f)| {
+                        (
+                            k.clone(),
+                            Feed {
+                                published: f.published,
+                                fetched: f.fetched,
+                                nets: vec![],
+                                credit: String::new(),
+                            },
+                        )
+                    })
+                    .collect(),
+                ..State::default()
+            },
+        };
+        db.set("pending-summary", &compact)?;
         db.set("pending", p)?;
         db.set("pending-clock", &Timer::for_change(p))
     })
+}
+#[derive(Serialize, Deserialize)]
+pub struct Summary {
+    pub next: State,
+    pub deadline: i64,
+    pub confirmation: String,
+    pub ssh_move: Option<ssh_port::Move>,
+}
+pub fn pending_summary(db: &Db) -> Result<Option<Summary>> {
+    let summary = db.get("pending-summary")?;
+    ensure!(
+        summary.is_some() == db.has("pending")?,
+        "pending state mismatch; retry"
+    );
+    Ok(summary)
 }
 fn ticks() -> Result<u64> {
     let up = fs::read_to_string("/proc/uptime")?;
@@ -83,7 +128,7 @@ pub fn boot() -> Result<String> {
 fn active_watcher() -> bool {
     capture(
         "systemctl",
-        &["is-active", "--quiet", "vps-security-recovery.path"],
+        &["is-active", "--quiet", "vps-security-v6-recovery.path"],
     )
     .is_some()
 }
@@ -197,6 +242,146 @@ pub fn preview(old: Option<&State>, candidate: &State) -> Result<Value> {
 pub fn stage(db: &Db, next: State, base: u64, background: bool, safe: bool) -> Result<Value> {
     stage_inner(db, next, base, background, safe, None, None)
 }
+
+// Exact host edits do not need to deserialize, clone or publish the full
+// policy. Any remote change requiring confirmation takes the complete path.
+pub fn point_edit(
+    db: &Db,
+    kind: &str,
+    op: &str,
+    n: IpNet,
+    preview: bool,
+    safe: bool,
+    digest: Option<&str>,
+) -> Result<Option<Value>> {
+    let add = match op {
+        "add" => true,
+        "del" => false,
+        _ => return Ok(None),
+    };
+    if !matches!(kind, "allow" | "block") || n != IpNet::from(n.addr()) || safe {
+        return Ok(None);
+    }
+    let remote = session().is_some() || peer().is_some();
+    if remote && ((kind == "block") == add) {
+        return Ok(None);
+    }
+    let _write = db::lock()?;
+    ready(db)?;
+    let ip = n.addr();
+    let mut next = db.for_ip(ip)?;
+    if remote && !next.stale.is_empty() {
+        return Ok(None);
+    }
+    let base = next.generation;
+    let list = if kind == "allow" {
+        &mut next.policy.allow
+    } else {
+        &mut next.policy.block
+    };
+    let previous = list.binary_search(&n);
+    ensure!(add || previous.is_ok(), "有条目不在名单中，整批未改动");
+    let changed = previous.is_ok() != add;
+    if !db.point_budget(changed && add)? {
+        return Ok(None);
+    }
+    // A preview binds this operation and the immutable policy generation.
+    let sum = hash(&serde_json::to_vec(&("v6-point", base, kind, op, n))?);
+    if changed {
+        if add {
+            list.push(n);
+        } else {
+            list.remove(previous.expect("checked membership"));
+        }
+    }
+    let management = if let Some((client, port)) = peer() {
+        let entry = ingress::Entry {
+            forward: false,
+            udp: false,
+            port,
+        };
+        let managed = if ip == client {
+            &next
+        } else {
+            &db.for_ip(client)?
+        };
+        let verdict = ingress::explain(managed, &db.bans()?, client, entry);
+        ensure!(
+            preview || verdict["policy_action"] != "block",
+            "policy blocks this SSH client"
+        );
+        json!({"entry":entry,"action":verdict["policy_action"],"reason":verdict["reason"]})
+    } else {
+        Value::Null
+    };
+    if preview {
+        let mut changes = json!({});
+        if changed {
+            changes[kind] =
+                json!({"added":if add{vec![n]}else{vec![]},"removed":if add{vec![]}else{vec![n]}});
+        }
+        return Ok(Some(
+            json!({"base_generation":base,"policy_digest":sum,"changes":changes,"sources":next.policy.sources(),"remote_confirmation":false,"management":management,"apply":false}),
+        ));
+    }
+    ensure!(
+        digest.is_none_or(|d| d == sum),
+        "策略或名单快照已变化，请重新预览"
+    );
+    let head = db.head()?;
+    ensure!(
+        matches!(firewall::structure(&head)?, "observe" | "enforce"),
+        "kernel rules changed; inspect health first"
+    );
+    let set = firewall::point_set(&next, kind, ip);
+    ensure!(
+        netlink::contains(&set, ip)? == previous.is_ok(),
+        "static drift; inspect health first"
+    );
+    if !changed {
+        return Ok(Some(
+            json!({"unchanged":true,"generation":base,"pending":false}),
+        ));
+    }
+    next.generation = base + 1;
+    // The rollback record is intentionally expired. A process killed between
+    // kernel ACK and SQLite commit must undo, never confirm a partial policy.
+    let p = Pending {
+        next,
+        feed_delta: Value::Null,
+        ssh_auth: None,
+        ssh_move: None,
+        deadline: now(),
+        tick: ticks()?,
+        remote,
+        boot: boot()?,
+        previous_live: true,
+        archive: true,
+        replace_allow: kind == "allow",
+        digest: sum.clone(),
+        confirmation: String::new(),
+    };
+    atomic(&format!("{ROOT}/recover"), b"pending", 0o600)?;
+    record(db, &p)?;
+    let applied = (|| -> Result<()> {
+        netlink::static_point(&p.next, kind, ip, add)?;
+        ensure!(
+            netlink::contains(&set, ip)? == add,
+            "kernel point verification failed"
+        );
+        db.commit_point(kind, ip, add)
+    })();
+    if let Err(err) = applied {
+        if db.has("pending")? {
+            undo(db, &p)?;
+        }
+        return Err(err);
+    }
+    let _ = fs::remove_file(format!("{ROOT}/recover"));
+    Ok(Some(
+        json!({"policy_digest":sum,"generation":base+1,"pending":false,"cached_sources":p.next.stale,"next":"committed"}),
+    ))
+}
 pub fn stage_ssh(db: &Db, next: State, base: u64, plan: ssh_port::Move) -> Result<Value> {
     stage_inner(db, next, base, false, true, Some(plan), None)
 }
@@ -216,7 +401,7 @@ fn stage_inner(
     next.valid()?;
     let _write = db::lock()?;
     ready(db)?;
-    let old = db.get::<State>("active")?;
+    let old = db.active()?;
     ensure!(
         old.is_some() || (!db.has("head")? && base == 0),
         "inconsistent active state, run health --repair"
@@ -267,6 +452,26 @@ fn stage_inner(
         )
     }
     let remote = session().is_some() || peer().is_some();
+    // Updated timestamps, credit notices and freshness do not change what
+    // packets match. Keep counters, rate buckets and installed sets intact.
+    if live
+        && background
+        && let Some(prior) = &old
+        && prior.policy == next.policy
+        && prior.feeds.len() == next.feeds.len()
+        && prior
+            .feeds
+            .iter()
+            .all(|(k, f)| next.feeds.get(k).is_some_and(|v| v.nets == f.nets))
+    {
+        next.generation = base + 1;
+        next.kernel.clone_from(&prior.kernel);
+        next.partitions.clone_from(&prior.partitions);
+        db.save(&next, false, false)?;
+        return Ok(
+            json!({"unchanged":true,"metadata_only":true,"generation":next.generation,"pending":false,"cached_sources":next.stale}),
+        );
+    }
     let wait = safe
         || (remote
             && (!live
@@ -298,6 +503,7 @@ fn stage_inner(
         update_only(&s.policy, &next.policy)
             && (point.is_some()
                 || ssh_auth.is_some()
+                || (s.policy.block == next.policy.block && s.policy.allow == next.policy.allow)
                 || (s.partitions.is_empty()
                     && next.policy.block.len() + next.policy.allow.len() <= firewall::PART / 2))
     }) && live;
@@ -305,6 +511,10 @@ fn stage_inner(
         crate::monitor::sample(db)?;
     }
     if old.is_none() {
+        ensure!(
+            !netlink::competing_instance()?,
+            "另一个 VPS Security 实例正在管理防火墙，请先确认保护范围以免重叠接管"
+        );
         ensure!(
             !Path::new(SYSCTL).exists(),
             "unmanaged sysctl file detected"
@@ -342,6 +552,7 @@ fn stage_inner(
             netlink::static_point(&pending.next, name, ip, add)?;
             pending.next.kernel = old.as_ref().context("base")?.kernel.clone();
         } else if incremental {
+            pending.next.partitions = old.as_ref().context("missing base")?.partitions.clone();
             firewall::patch(old.as_ref().context("missing base")?, &mut pending.next)?;
         } else {
             firewall::apply_ports(
@@ -424,7 +635,7 @@ fn undo(db: &Db, p: &Pending) -> Result<()> {
     if let Some((before, next)) = db.get::<(host::Baseline, host::Baseline)>("sysctl-intent")? {
         host::transition(&next, &before).context("manual recovery needed: sysctl rollback")?;
     }
-    if let Some(mut before) = db.get::<State>("active")?
+    if let Some(mut before) = db.active()?
         && p.previous_live
     {
         before.valid()?;
@@ -444,6 +655,8 @@ fn undo(db: &Db, p: &Pending) -> Result<()> {
     db.tx(|| {
         db.del("sysctl-intent")?;
         db.del("pending-clock")?;
+        defense::cancel(db)?;
+        db.del("pending-summary")?;
         db.del("pending")?;
         incidents::emit(
             db,
@@ -492,6 +705,9 @@ pub fn finish(db: &Db, action: &str, code: Option<&str>) -> Result<Value> {
                     session().is_some_and(|start| start > p.tick),
                     "use a fresh SSH transport created AFTER the change"
                 );
+                if p.ssh_move.is_none() {
+                    ssh_port::login_on(p.next.policy.ssh_port)?;
+                }
             }
             if let Some(plan) = &p.ssh_move {
                 plan.check_login()?;
@@ -520,7 +736,7 @@ pub fn finish(db: &Db, action: &str, code: Option<&str>) -> Result<Value> {
             return Ok(json!({"committed":p.next.generation}));
         }
     } else if action == "boot" {
-        if let Some(mut s) = db.get::<State>("active")? {
+        if let Some(mut s) = db.active()? {
             s.valid()?;
             if !firewall::exists()? {
                 firewall::apply(&mut s, &db.bans()?)?;
@@ -540,7 +756,7 @@ pub fn finish(db: &Db, action: &str, code: Option<&str>) -> Result<Value> {
                 firewall::timed_matches(&db.bans()?)?,
                 "expiry verification failed"
             );
-            db.del("dirty")?;
+            guard::ack(db)?;
         }
     } else {
         ensure!(action == "tick", "no pending change")
@@ -586,6 +802,7 @@ fn inspect(db: &Db, repair: bool, automatic: bool) -> Result<Value> {
                 matches!(firewall::status(&s)?, "enforce" | "observe" | "missing"),
                 "mirror not applicable"
             );
+            db.preserve_backup_base()?;
             db.republish(&s)?;
             s
         }
@@ -658,7 +875,7 @@ fn inspect(db: &Db, repair: bool, automatic: bool) -> Result<Value> {
                 firewall::reconcile(&bans)?;
                 ensure!(firewall::stable_timed(&bans)?, "expiry verification failed");
             }
-            db.del("dirty")?;
+            guard::ack(db)?;
         } else if db.has("dirty")? || !matches {
             issues.push("timed set drift or recovery pending".to_owned());
         }
@@ -695,7 +912,7 @@ fn inspect(db: &Db, repair: bool, automatic: bool) -> Result<Value> {
         ] {
             if capture(
                 "systemctl",
-                &["is-active", "--quiet", &format!("vps-security-{unit}")],
+                &["is-active", "--quiet", &format!("vps-security-v6-{unit}")],
             )
             .is_none()
             {

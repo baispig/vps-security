@@ -81,7 +81,7 @@ p = start()
 try:
     screen = read(home)
     check_screen(screen, 24, 80, list(range(1, 41)))
-    assert "每日丢包" in screen and "40  卸载程序" in screen
+    assert "每日丢包" in screen and "40  卸载程序" in screen and "W Web" in screen
     print(screen)
     for query, expected in [("Podman", "16  转发范围"), ("误封", "08  解除封禁"),
                             ("网站", "17  端口规则"), ("AS31898", "21  名单与重试")]:
@@ -200,7 +200,7 @@ try:
     send("saved.toml", "回车返回首页 > ")
     assert Path("saved.toml").stat().st_mode & 0o777 == 0o600
     data = Path("saved.toml").read_bytes()
-    assert b"schema = 5" in data
+    assert b"schema = 6" in data
     send("", home)
     send("31", "导出策略 > ")
     send("1", ".toml] > ")

@@ -18,8 +18,8 @@ pub fn load(file: &str) -> Result<(Policy, u64)> {
 pub(crate) fn parse(input: &str) -> Result<(Policy, u64)> {
     let mut t = toml::from_str::<toml::Table>(input)?;
     ensure!(
-        t.remove("schema").and_then(|v| v.as_integer()) == Some(5),
-        "expected schema = 5"
+        t.remove("schema").and_then(|v| v.as_integer()) == Some(6),
+        "expected schema = 6"
     );
     let base = t
         .remove("base_generation")
@@ -60,7 +60,7 @@ pub fn export(p: &Policy, generation: u64) -> Result<String> {
             t.remove(key);
         }
     }
-    t.insert("schema".into(), 5i64.into());
+    t.insert("schema".into(), 6i64.into());
     t.insert("base_generation".into(), i64::try_from(generation)?.into());
     Ok(toml::to_string_pretty(&t)?)
 }
@@ -78,8 +78,8 @@ fn schema_and_presets() -> Result<()> {
         assert!(parse(&(doc + "\nguard = false\n")).is_err());
     }
     assert!(parse("profile='light'").is_err());
-    assert!(parse("schema=5\nbase_generation=1\nprofile='custom'").is_err());
-    let p = parse("schema=5\nbase_generation=0\nprofile='strict'")?.0;
+    assert!(parse("schema=6\nbase_generation=1\nprofile='custom'").is_err());
+    let p = parse("schema=6\nbase_generation=0\nprofile='strict'")?.0;
     assert!(p.guard && !p.harden && p.rate && p.heal && !p.observe);
     Ok(())
 }

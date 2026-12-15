@@ -1,0 +1,60 @@
+:root{color-scheme:light dark;--bg:#f2f5f9;--card:#fff;--ink:#13263f;--line:#dce4ed;--muted:#51647b;--blue:#1857bd;--green:#076b55;--amber:#a85003;--red:#b1273f;--hover:#edf3fe}
+@media(prefers-color-scheme:dark){:root{--bg:#101722;--card:#192434;--ink:#e9f0fa;--line:#304259;--muted:#a3b6ce;--blue:#8bb8ff;--green:#60d8b1;--amber:#ffbd77;--red:#ff9aaa;--hover:#263855}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.6 system-ui,"Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
+[hidden]{display:none!important}
+.bound{width:min(1160px,93%);margin:auto}
+header{background:var(--card);border-bottom:1px solid var(--line);padding:18px 0}
+.brand,.bar,.rail,form,nav,.actions{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.brand{font-size:19px;font-weight:720;letter-spacing:-.6px;gap:8px}
+svg,.eyebrow,.link{color:var(--blue)}
+.bar,.rail{justify-content:space-between}
+small,footer,#role,.sub,.eyebrow{color:var(--muted);font-size:13px;font-weight:450;letter-spacing:0}
+button,input{font:inherit;min-height:39px;line-height:1.35;border-radius:8px;border:1px solid var(--line);color:inherit;background:var(--card);padding:8px 14px}
+button{cursor:pointer;font-weight:560;transition:background .12s}
+button:hover,.link:hover{background:var(--hover)}
+button.primary{background:#1554b4;border-color:#1554b4;color:white}
+button.primary:hover{background:#0e438f}
+button:disabled{opacity:.6;cursor:wait}
+button.link{padding:0;min-height:28px;background:none;border:0;text-align:left;word-break:break-all}
+:focus-visible{outline:3px solid var(--blue);outline-offset:2px}
+input{min-width:0;flex:1}
+.rail{padding:18px 0 13px;border-bottom:1px solid var(--line)}
+nav{gap:4px}
+nav button{background:none;border:0;color:var(--muted)}
+nav [aria-current=page]{color:var(--blue);background:var(--card);box-shadow:0 1px 3px #112c4b12}
+h1,h2,p{margin:0}
+h1{font-size:24px;letter-spacing:-.6px}h2{font-size:16px}
+.heading{margin:22px 0 17px}
+section,.metric,#message,#lookup{background:var(--card);border:1px solid var(--line);border-radius:13px;padding:19px 21px;margin-bottom:15px}
+#pair{max-width:450px;margin:8vh auto 1em;padding:32px}
+#pair h1{margin:7px 0 12px}
+#pair p,.sub{margin:6px 0 12px;color:var(--muted)}
+#login{display:grid;gap:9px;margin:20px 0}
+#message{color:var(--red);margin:18px auto;max-width:700px;overflow-wrap:anywhere}
+.metrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px}
+.metric strong{display:block;font-size:clamp(21px,2.15vw,30px);letter-spacing:-.4px;overflow-wrap:anywhere;margin-top:3px}
+.details{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,235px),1fr));gap:0 26px}
+.detail{display:flex;gap:10px;justify-content:space-between;align-items:baseline;padding:11px 0;border-bottom:1px solid var(--line)}
+.detail span{overflow-wrap:anywhere;text-align:right}
+.detail small{flex:none}
+.good{color:var(--green)}.warn{color:var(--amber)}.bad{color:var(--red)}
+#impact section{border-color:var(--blue)}
+table{font:inherit;border-collapse:collapse;width:100%;margin:12px 0 0;font-size:13px}
+th,td{text-align:left;padding:11px 9px;border-bottom:1px solid var(--line);overflow-wrap:anywhere;vertical-align:top;max-width:330px}
+th{font-weight:550;color:var(--muted);background:var(--bg);white-space:nowrap}
+tbody tr:last-child td{border:0}
+tbody tr:hover{background:var(--hover)}
+.actions{margin-top:16px}footer{margin:24px 0}
+@media(max-width:760px){
+.metrics{grid-template-columns:repeat(2,minmax(0,1fr));gap:9px;margin-bottom:12px}
+.metric,section,#lookup{padding:13px;margin-bottom:10px}.metric{margin-bottom:0}
+button,input{min-height:43px;padding:9px;font-size:15px}
+#lookup{display:grid;grid-template-columns:auto 1fr}#lookup button{grid-column:1/-1}
+nav{gap:2px}nav button{font-size:14px}
+thead{display:none}table,tbody,tr,td{display:block;max-width:none}
+tr{padding:11px 0;border-top:1px solid var(--line)}
+td{border:0;padding:3px 0;display:grid;grid-template-columns:85px minmax(0,1fr)}
+td:before{content:attr(data-label);color:var(--muted)}
+h1{font-size:21px}#pair{padding:22px}.brand{font-size:17px}.bar{gap:7px}
+}

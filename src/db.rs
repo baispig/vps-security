@@ -2,6 +2,8 @@ use crate::*;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::de::DeserializeOwned;
 use std::{fs::File, os::fd::AsRawFd};
+#[path = "index.rs"]
+mod index;
 pub struct Db(pub Connection);
 
 #[derive(Debug, serde::Serialize, serde::Deserialize, PartialEq)]
@@ -90,7 +92,7 @@ impl Db {
             ensure!(!c.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table') AND (SELECT user_version FROM pragma_user_version)=0",[],|r|r.get::<_,bool>(0))?, "unknown database, refusing to initialize");
         } else {
             ensure!(
-                version == 5 && owner == 0x56505335,
+                version == 6 && owner == 0x56505336,
                 "unknown database owner or format"
             );
         }
@@ -105,7 +107,9 @@ impl Db {
  CREATE INDEX IF NOT EXISTS penalties_key ON penalties(origin,at);
  CREATE TABLE IF NOT EXISTS cursors(cursor TEXT PRIMARY KEY,at INTEGER);
  CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY,val TEXT NOT NULL,sha TEXT NOT NULL);
- CREATE TABLE IF NOT EXISTS snapshots(id INTEGER PRIMARY KEY AUTOINCREMENT,at INTEGER,data TEXT,sha TEXT);
+ CREATE TABLE IF NOT EXISTS snapshots(id INTEGER PRIMARY KEY AUTOINCREMENT,at INTEGER,base TEXT NOT NULL,data TEXT NOT NULL,sha TEXT NOT NULL);
+ CREATE TABLE IF NOT EXISTS bases(sha TEXT PRIMARY KEY,data TEXT NOT NULL);
+ CREATE TABLE IF NOT EXISTS pages(kind TEXT,family INTEGER,prefix INTEGER,lo BLOB,data BLOB NOT NULL,sha BLOB NOT NULL,PRIMARY KEY(kind,family,prefix,lo)) WITHOUT ROWID;
  CREATE TABLE IF NOT EXISTS bans(kind TEXT,net TEXT,until INTEGER,PRIMARY KEY(kind,net));
  CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY,at INTEGER,kind TEXT,origin TEXT,seconds INTEGER);
  CREATE INDEX IF NOT EXISTS events_ip ON events(origin,kind,at);
@@ -118,16 +122,17 @@ impl Db {
  CREATE INDEX IF NOT EXISTS incident_group ON incidents(kind,subject,level,at DESC);
  CREATE INDEX IF NOT EXISTS incident_open ON incidents(closed,level,at);
  CREATE TABLE IF NOT EXISTS queue(key TEXT PRIMARY KEY,body TEXT,created INTEGER,due INTEGER,attempt INTEGER);
- PRAGMA application_id=0x56505335; PRAGMA user_version=5; COMMIT;")?;
+ PRAGMA application_id=0x56505336; PRAGMA user_version=6; COMMIT;")?;
         }
         // Session evidence and the journal cursor share one SQLite transaction.
         c.execute_batch("
- CREATE TABLE IF NOT EXISTS ssh_pending(session TEXT PRIMARY KEY,at INTEGER NOT NULL,invalid INTEGER NOT NULL);
+ CREATE TABLE IF NOT EXISTS ssh_pending(session TEXT PRIMARY KEY,at INTEGER NOT NULL,invalid INTEGER NOT NULL,micros INTEGER NOT NULL);
  CREATE INDEX IF NOT EXISTS ssh_pending_at ON ssh_pending(at);
  CREATE TABLE IF NOT EXISTS ssh_daily(day TEXT,signal TEXT,n INTEGER NOT NULL,PRIMARY KEY(day,signal)) WITHOUT ROWID;
  CREATE TABLE IF NOT EXISTS ssh_detail(id INTEGER PRIMARY KEY REFERENCES events(id) ON DELETE CASCADE,
     method TEXT NOT NULL,invalid INTEGER NOT NULL,account TEXT,fingerprint TEXT);
  CREATE INDEX IF NOT EXISTS ssh_keys ON ssh_detail(account,fingerprint) WHERE fingerprint IS NOT NULL;")?;
+        defense::schema(&c)?;
         Ok(Self(c))
     }
     pub fn get<T: DeserializeOwned>(&self, k: &str) -> Result<Option<T>> {
@@ -177,12 +182,21 @@ impl Db {
         Ok(h)
     }
     pub fn index(&self, s: &State, replace: bool) -> Result<()> {
+        defense::activate(self, &s.policy)?;
+        self.reindex(s)?;
         self.set("generation", &s.generation)?;
         self.set("head", &Head::from_state(s))?;
         if replace {
             self.0.execute("DELETE FROM allowed", [])?;
             let mut q = self.0.prepare("INSERT INTO allowed VALUES(?,?,?)")?;
-            for n in IpNet::aggregate(&s.policy.allow) {
+            for n in IpNet::aggregate(
+                &s.policy
+                    .allow
+                    .iter()
+                    .filter(|n| n.network() != n.broadcast())
+                    .copied()
+                    .collect::<Vec<_>>(),
+            ) {
                 q.execute(params![
                     n.addr().is_ipv4(),
                     address(n.network()),
@@ -200,7 +214,17 @@ impl Db {
             .0
             .prepare("SELECT lo,hi,family FROM allowed ORDER BY family DESC,lo")?;
         let mut rows = q.query([])?;
-        let mut nets = IpNet::aggregate(&s.policy.allow);
+        if !self.pages_match(s)? {
+            return Ok(false);
+        }
+        let mut nets = IpNet::aggregate(
+            &s.policy
+                .allow
+                .iter()
+                .filter(|n| n.network() != n.broadcast())
+                .copied()
+                .collect::<Vec<_>>(),
+        );
         nets.sort_by_key(|n| n.addr());
         for n in nets {
             let Some(row) = rows.next()? else {
@@ -216,6 +240,16 @@ impl Db {
         Ok(rows.next()?.is_none())
     }
     pub fn whitelisted(&self, ip: IpAddr) -> Result<bool> {
+        if self.has("lookup")? {
+            if self.exact_match("allow", ip)? {
+                return Ok(true);
+            }
+        } else {
+            ensure!(
+                !self.has("active")?,
+                "missing policy index; run health --repair"
+            );
+        }
         Ok(self.0.query_row("SELECT coalesce((SELECT hi>=?2 FROM allowed WHERE family=?1 AND lo<=?2 ORDER BY lo DESC LIMIT 1),0)",params![ip.is_ipv4(),address(ip)],|r|r.get(0))?)
     }
     // Lookup cost is bounded by the number of supported prefix lengths, even
@@ -269,7 +303,7 @@ impl Db {
     }
     pub fn state(&self) -> Result<State> {
         let s: State = self
-            .get("active")?
+            .active()?
             .context("initialize or apply a policy first")?;
         s.valid()?;
         Ok(s)
@@ -282,9 +316,12 @@ impl Db {
     }
     fn archive_active(&self) -> Result<()> {
         if self.has("active")? {
+            let points = self.points()?;
+            let data = serde_json::to_string(&points)?;
+            let sha = hash(data.as_bytes());
             self.0.execute(
-                "INSERT INTO snapshots(at,data,sha) SELECT ?,val,sha FROM kv WHERE key='active'",
-                [now()],
+                "INSERT INTO snapshots(at,base,data,sha) VALUES(?,?,?,?)",
+                params![now(), points.base, data, sha],
             )?;
             self.0.execute_batch(
                 "DELETE FROM snapshots WHERE id NOT IN (SELECT id FROM snapshots ORDER BY id DESC LIMIT 5)"
@@ -292,11 +329,21 @@ impl Db {
         }
         Ok(())
     }
+    fn retain_base(&self) -> Result<()> {
+        // One immutable base per full generation. Hundreds of point edits
+        // can share the same base without a full snapshot copy per edit.
+        self.0.execute_batch("DELETE FROM bases WHERE sha NOT IN (SELECT base FROM snapshots);
+          INSERT OR IGNORE INTO bases(sha,data) SELECT sha,val FROM kv WHERE key='active' AND sha IN (SELECT base FROM snapshots);")?;
+        Ok(())
+    }
     pub fn detach(&self) -> Result<()> {
         // Uninstalled policy is history only. An installer must never mistake it
         // for a live policy or inherit temporary trusted clients.
         self.tx(|| {
+            defense::detach(self)?;
             self.archive_active()?;
+            self.retain_base()?;
+            self.0.execute_batch("DELETE FROM pages; DELETE FROM kv WHERE key IN ('points','points-backup','lookup','pending-summary')")?;
             self.0.execute_batch(
                 "DELETE FROM kv WHERE key IN ('active','generation','head','mirror','dirty','receipt','sysctl-intent','counters','previous','cursor','last-repair','last-check','next-refresh','feed-retries','prefetched');
                  DELETE FROM kv WHERE key IN ('baseline','inventory-cache','drift-key','last-health','last-feeds','feed-deltas','auth-backup');
@@ -309,16 +356,18 @@ impl Db {
     pub fn save(&self, s: &State, archive: bool, replace: bool) -> Result<()> {
         let raw = serde_json::to_string(s)?;
         let sha = hash(raw.as_bytes());
-        atomic(&slot(s.generation), raw.as_bytes(), 0o600)?;
+        let target = self.next_slot(s.generation)?;
+        atomic(&slot(target), raw.as_bytes(), 0o600)?;
         self.tx(|| {
             if archive {
                 self.archive_active()?;
             }
+            self.retain_base()?;
             self.0.execute(
                 "INSERT OR REPLACE INTO kv VALUES('active',?,?)",
                 params![raw, sha],
             )?;
-            self.set("mirror", &(s.generation, &sha))?;
+            self.set("mirror", &(target, &sha))?;
             self.index(s, replace)?;
             if let Some((_, after)) =
                 self.get::<(host::Baseline, host::Baseline)>("sysctl-intent")?
@@ -351,6 +400,7 @@ impl Db {
                 self.del("delta-intent")?;
             }
             self.del("pending-clock")?;
+            self.del("pending-summary")?;
             self.del("pending")?;
             incidents::emit(
                 self,
@@ -364,17 +414,30 @@ impl Db {
     }
     pub fn republish(&self, s: &State) -> Result<()> {
         let data = serde_json::to_vec(s)?;
-        atomic(&slot(s.generation), &data, 0o600)?;
+        let target = self.next_slot(s.generation).unwrap_or(s.generation);
+        atomic(&slot(target), &data, 0o600)?;
         self.tx(|| {
+            self.retain_base()?;
             self.set("active", s)?;
-            self.set("mirror", &(s.generation, hash(&data)))?;
+            self.set("mirror", &(target, hash(&data)))?;
             self.index(s, true)
         })
+    }
+    fn next_slot(&self, generation: u64) -> Result<u64> {
+        // The mirror identifies the immutable base slot. Point edits advance
+        // the generation independently, so parity alone isn't sufficient.
+        Ok(self
+            .get::<(u64, String)>("mirror")?
+            .map_or(generation, |(previous, _)| 1 - previous % 2))
     }
     pub fn mirror_matches(&self, s: &State) -> Result<bool> {
         let (generation, digest): (u64, String) =
             self.get("mirror")?.context("missing mirror pointer")?;
-        if generation != s.generation {
+        let journal = self.points()?;
+        if journal.base != digest
+            || self.get::<index::Journal>("points-backup")?.as_ref() != Some(&journal)
+            || journal.generation() != s.generation
+        {
             return Ok(false);
         }
         let mut hash = Sha256::new();
@@ -382,31 +445,62 @@ impl Db {
         if format!("{:x}", hash.finalize_reset()) != digest {
             return Ok(false);
         }
-        let mut writer = std::io::BufWriter::new(&mut hash);
-        serde_json::to_writer(&mut writer, s)?;
-        writer.flush()?;
-        drop(writer);
-        Ok(format!("{:x}", hash.finalize()) == digest)
+        let sha: String = self
+            .0
+            .query_row("SELECT sha FROM kv WHERE key='active'", [], |r| r.get(0))?;
+        Ok(sha == digest)
     }
     pub fn mirror_data(&self) -> Result<Vec<u8>> {
         let (g, h): (u64, String) = self.get("mirror")?.context("missing mirror pointer")?;
         let bytes = fs::read(slot(g))?;
         ensure!(hash(&bytes) == h, "invalid mirror");
-        Ok(bytes)
+        let points = self
+            .get::<index::Journal>("points-backup")?
+            .context("missing backup journal")?;
+        ensure!(points.base == h, "wrong snapshot base");
+        if points.edits.is_empty() {
+            return Ok(bytes);
+        }
+        let s = points.apply(serde_json::from_slice(&bytes)?)?;
+        Ok(serde_json::to_vec(&s)?)
     }
     pub fn backup(&self) -> Result<State> {
         let s: State = serde_json::from_slice(&self.mirror_data()?)?;
         s.valid()?;
         Ok(s)
     }
+    // A corrupt active row may still be the shared parent of several
+    // revisions. Preserve the verified base from disk before republishing
+    // the reconstructed policy, otherwise history would copy the damage.
+    pub fn preserve_backup_base(&self) -> Result<()> {
+        let (g, sha): (u64, String) = self.get("mirror")?.context("missing mirror pointer")?;
+        if self.0.query_row(
+            "SELECT EXISTS(SELECT 1 FROM snapshots WHERE base=?)",
+            [&sha],
+            |r| r.get::<_, bool>(0),
+        )? {
+            let raw = fs::read_to_string(slot(g))?;
+            ensure!(hash(raw.as_bytes()) == sha, "invalid mirror base");
+            self.0.execute(
+                "INSERT OR REPLACE INTO bases(sha,data) VALUES(?,?)",
+                params![sha, raw],
+            )?;
+        }
+        Ok(())
+    }
     pub fn revision(&self, id: i64) -> Result<State> {
-        let (s, h): (String, String) =
+        let (s, h, base): (String, String, String) =
             self.0
-                .query_row("SELECT data,sha FROM snapshots WHERE id=?", [id], |r| {
-                    Ok((r.get(0)?, r.get(1)?))
+                .query_row("SELECT data,sha,COALESCE((SELECT data FROM bases WHERE sha=snapshots.base),(SELECT val FROM kv WHERE key='active' AND sha=snapshots.base)) FROM snapshots WHERE id=?", [id], |r| {
+                    Ok((r.get(0)?, r.get(1)?,r.get(2)?))
                 })?;
         ensure!(hash(s.as_bytes()) == h, "invalid snapshot");
-        let state: State = serde_json::from_str(&s)?;
+        let journal: index::Journal = serde_json::from_str(&s)?;
+        ensure!(
+            hash(base.as_bytes()) == journal.base,
+            "invalid snapshot base"
+        );
+        let state = journal.apply(serde_json::from_str(&base)?)?;
         state.valid()?;
         Ok(state)
     }
@@ -472,6 +566,7 @@ impl Db {
         )?)
     }
     pub fn clean(&self) -> Result<()> {
+        defense::clean(self)?;
         self.0.execute(
             "DELETE FROM cursors WHERE at<? OR rowid <= (SELECT max(rowid)-50000 FROM cursors)",
             [now() - 86400],

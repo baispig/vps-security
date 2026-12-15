@@ -11,7 +11,7 @@ import termios
 import time
 
 assert os.geteuid() == 0 and os.environ.get("SSH_CONNECTION")
-assert Path("/var/lib/cloud/data/instance-id").read_text().strip() == "vps-security-500"
+assert Path("/var/lib/cloud/data/instance-id").read_text().strip() == "vps-security-600"
 operation = sys.argv[1]
 assert operation in {"reject", "confirm", "cancel", "move", "verbose"}
 

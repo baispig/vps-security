@@ -3,7 +3,9 @@
 set -eu
 test -f /.dockerenv
 test "$VPS_ISOLATED" = yes
+# shellcheck disable=SC1091
 . /etc/os-release
+echo "$PRETTY_NAME $(uname -m)"
 case "$ID" in
  debian|ubuntu)
  export DEBIAN_FRONTEND=noninteractive
@@ -15,8 +17,11 @@ case "$ID" in
  *) exit 2 ;;
 esac
 v(){ /bin/vps-security --json "$@"; }
-v --version
+v --version | grep '^vps-security 6\.'
+nft --version
 nft add table inet other_application
+nft add chain inet other_application untouched
+nft list table inet other_application >/tmp/before
 v init --mode docker --offline --no-auto-ban
 v status | grep '"guard":false' | grep '"rate":true' | grep '"ssh_defense":"paused"'
 v defense resume --commit
@@ -43,13 +48,14 @@ v unban 198.51.100.2
 v unban 2001:db8::1
 v trust 2001:db8::8 --revoke
 v profile standard --commit
-v health
+v health | grep '"ok":true'
 v history | grep revision
 if v ban 127.0.0.1 --for 1h; then exit 1; fi
 if v list allow add 0.0.0.0/0; then exit 1; fi
-nft delete table inet vps_guard5
+nft delete table inet vps_guard6
 v health --repair | grep '"ok":true'
-nft flush chain inet vps_guard5 sources
+nft flush chain inet vps_guard6 sources
 if v health --repair; then exit 1; fi
-nft list table inet other_application
+nft list table inet other_application >/tmp/after
+test "$(cat /tmp/before)" = "$(cat /tmp/after)"
 echo "PASS $PRETTY_NAME"

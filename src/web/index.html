@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VPS Security · 私有控制台</title>
+<link rel="stylesheet" href="/app.css">
+<script defer src="/app.js"></script>
+</head>
+<body>
+<header><div class="bound bar"><div class="brand"><svg width="29" height="32" viewBox="0 0 32 34" fill="none" aria-hidden="true"><path d="M16 1 30 6v11q-1 10-14 16Q3 27 2 17V6Z" fill="currentColor"/><path d="m9 15 5 5 9-10" stroke="var(--card)" stroke-width="3.5"/></svg> VPS Security <small>6.0</small></div><div class="bar"><span id="role">私有控制台</span><button id="quit" hidden>退出</button></div></div></header>
+<main class="bound">
+<section id="pair">
+<div class="eyebrow">SSH &nbsp; / &nbsp; 本机连接</div>
+<h1>连接安全控制台</h1>
+<p>输入服务器终端显示的一次性配对码。配对码在两分钟内有效。</p>
+<form id="login"><label for="code">配对码</label><input type="password" id="code" maxlength="32" minlength="32" autocomplete="off" required autofocus><button class="primary">连接</button></form>
+<small>会话保存在当前页面。刷新或关闭后，请在终端重新开启。</small>
+</section>
+<div id="message" role="alert" hidden></div>
+<div id="shell" hidden>
+<div class="rail"><nav aria-label="控制台">
+<button data-tab="status">安全概览</button><button data-tab="check">IP 排障</button>
+<button data-tab="logins">SSH 与身份</button><button data-tab="policy">策略与入口</button><button data-tab="events">事件与恢复</button>
+</nav><button id="refresh">刷新</button></div>
+<div class="bar heading"><h1 id="title"></h1><small id="stamp"></small></div>
+<form id="lookup" hidden><label for="ip">来源 IP</label><input id="ip" placeholder="IPv4 或 IPv6" maxlength="48" required spellcheck="false"><label for="entry">入口</label><input id="entry" maxlength="24" placeholder="host/tcp/443" spellcheck="false"><button class="primary">查询并对比</button></form>
+<div id="result"></div><div id="impact" aria-live="polite"></div>
+<footer>VPS Security　·　私有会话　·　空闲 10 分钟自动结束</footer>
+</div>
+</main></body></html>

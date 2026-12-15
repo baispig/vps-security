@@ -39,7 +39,7 @@ fn batch(b: &Ban, exists: bool) -> Result<Vec<u8>> {
         if (!insert && !exists) || (insert && b.until <= now()) {
             continue;
         }
-        let mut a = attr(1, b"vps_guard5\0");
+        let mut a = attr(1, b"vps_guard6\0");
         a.extend(attr(2, format!("{set}\0").as_bytes()));
         let mut item = attr(0x8001, &attr(1, &ip));
         if insert && !b.permanent() {
@@ -91,6 +91,43 @@ pub fn static_point(state: &State, name: &str, ip: IpAddr, add: bool) -> Result<
     ));
     data.extend(msg(17, 1, 3, &[]));
     transaction(&data, 1)
+}
+
+// Fill an unhooked table a page at a time. Each page fits in one nested
+// netlink attribute and both ends of every interval travel in the same batch.
+pub fn populate(set: &str, v4: bool, interval: bool, items: &[(u128, u128)]) -> Result<()> {
+    let max = if v4 { u32::MAX as u128 } else { u128::MAX };
+    for chunk in items.chunks(512) {
+        let mut outer = attr(1, format!("{}\0", firewall::TABLE).as_bytes());
+        outer.extend(attr(2, format!("{set}\0").as_bytes()));
+        let mut elems = Vec::with_capacity(chunk.len() * 64);
+        let mut push = |x: u128, end: bool| {
+            let bytes = x.to_be_bytes();
+            let raw = if v4 { &bytes[12..] } else { &bytes[..] };
+            let mut key = attr(0x8001, &attr(1, raw));
+            if end {
+                key.extend(attr(3, &1u32.to_be_bytes()));
+            }
+            elems.extend(attr(0x8001, &key));
+        };
+        for &(lo, hi) in chunk {
+            ensure!(
+                lo <= hi && hi <= max && (interval || lo == hi),
+                "invalid address range"
+            );
+            push(lo, false);
+            if interval && hi < max {
+                push(hi + 1, true);
+            }
+        }
+        ensure!(elems.len() + 4 <= u16::MAX as usize, "oversized page");
+        outer.extend(attr(0x8003, &elems));
+        let mut data = msg(16, 1, 1, &[]);
+        data.extend(msg(0xa0c, 0x605, 2, &outer));
+        data.extend(msg(17, 1, 3, &[]));
+        transaction(&data, 1)?;
+    }
+    Ok(())
 }
 fn transaction(data: &[u8], mut remaining: usize) -> Result<()> {
     // SAFETY: owned descriptor, zero-initialized kernel address, and bounded I/O
@@ -272,7 +309,52 @@ pub fn dump<T: Default>(set: &str, visit: impl Fn(&mut T, Element)) -> Result<T>
     })
 }
 fn request(op: u16, a: &[u8], mut visit: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
-    let req = msg(0x0a00 | op, 0x301, 11, a);
+    query(op, a, true, &mut visit)
+}
+// A GETSETELEM lookup asks the kernel's hash/interval index about one
+// address. Never infer absence from a timeout or a malformed response.
+pub fn contains(set: &str, ip: IpAddr) -> Result<bool> {
+    let mut a = attr(1, format!("{}\0", firewall::TABLE).as_bytes());
+    a.extend(attr(2, format!("{set}\0").as_bytes()));
+    let key = match ip {
+        IpAddr::V4(x) => attr(1, &x.octets()),
+        IpAddr::V6(x) => attr(1, &x.octets()),
+    };
+    a.extend(attr(0x8003, &attr(0x8001, &attr(0x8001, &key))));
+    let mut found = false;
+    let reply = query(13, &a, false, |packet| {
+        walk(packet, |tag, value| {
+            if tag == 3 {
+                walk(value, |_, el| {
+                    let entry = element(el)?;
+                    ensure!(
+                        !found && !entry.end && entry.addr <= firewall::scalar(ip),
+                        "unexpected set lookup"
+                    );
+                    found = true;
+                    Ok(())
+                })?;
+            }
+            Ok(())
+        })
+    });
+    match reply {
+        Err(e)
+            if e.downcast_ref::<io::Error>()
+                .and_then(io::Error::raw_os_error)
+                == Some(libc::ENOENT) =>
+        {
+            Ok(false)
+        }
+        Err(e) => Err(e),
+        Ok(()) => {
+            ensure!(found, "missing set lookup reply");
+            Ok(true)
+        }
+    }
+}
+fn query(op: u16, a: &[u8], dump: bool, mut visit: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
+    let req = msg(0x0a00 | op, if dump { 0x301 } else { 1 }, 11, a);
     // SAFETY: fd is owned for the entire loop. sendto/recvfrom receive exact buffer
     // lengths. The sender must be the kernel. All message slices are bounds-checked.
     unsafe {
@@ -299,7 +381,7 @@ fn request(op: u16, a: &[u8], mut visit: impl FnMut(&[u8]) -> Result<()>) -> Res
         {
             return Err(io::Error::last_os_error().into());
         }
-        let mut buf = vec![0u8; 131072];
+        let mut buf = vec![0u8; if dump { 131072 } else { 4096 }];
         let mut poll = libc::pollfd {
             fd,
             events: libc::POLLIN,
@@ -359,6 +441,9 @@ fn request(op: u16, a: &[u8], mut visit: impl FnMut(&[u8]) -> Result<()>) -> Res
                 ensure!(ty == (0x0a00 | (op - 1)), "unexpected netlink reply");
                 if data[16] == 1 {
                     visit(&data[20..length])?;
+                    if !dump {
+                        return Ok(());
+                    }
                 }
                 data = &data[length.next_multiple_of(4)..];
             }
@@ -407,10 +492,43 @@ pub fn managed() -> Result<bool> {
     Ok(found)
 }
 
+fn different_instance(data: &[u8]) -> Result<bool> {
+    let (mut other, mut owned) = (false, false);
+    walk(data, |tag, b| {
+        match tag {
+            1 => other = b.starts_with(b"vps_guard") && !own_table(b),
+            3 => owned = b == b"managed_by_vps_security\0",
+            _ => {}
+        }
+        Ok(())
+    })?;
+    Ok(other && owned)
+}
+
+// Detect another owner without loading its configuration or inferring
+// ownership from unrelated panel chains with a similar name.
+pub fn competing_instance() -> Result<bool> {
+    let mut found = false;
+    request(4, &[], |chain| {
+        found |= different_instance(chain)?;
+        Ok(())
+    })?;
+    Ok(found)
+}
+
 #[test]
 fn exact_ownership_marker() -> Result<()> {
-    let table = attr(1, b"vps_guard5\0");
+    let table = attr(1, b"vps_guard6\0");
     let name = attr(3, b"managed_by_vps_security\0");
+    assert!(!different_instance(
+        &[name.clone(), table.clone()].concat()
+    )?);
+    assert!(different_instance(
+        &[name.clone(), attr(1, b"vps_guard_other\0")].concat()
+    )?);
+    assert!(!different_instance(
+        &[name.clone(), attr(1, b"other_panel\0")].concat()
+    )?);
     assert!(marker(&[name.clone(), table.clone()].concat())?);
     assert!(!marker(&table)?);
     assert!(!marker(&name)?);

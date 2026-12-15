@@ -516,7 +516,7 @@ pub fn inventory(cache: Option<&Value>) -> Value {
         .collect();
     permissions.sort();
     permissions.dedup();
-    json!({"schema":5,"unreadable":skipped,"files":files,"listeners":listeners(),"uid_zero":uid_zero,"permission_review":permissions})
+    json!({"schema":6,"unreadable":skipped,"files":files,"listeners":listeners(),"uid_zero":uid_zero,"permission_review":permissions})
 }
 pub fn audit(db: &Db, record: bool, digest: Option<String>) -> Result<Value> {
     let current = inventory(None);

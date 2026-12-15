@@ -1,24 +1,28 @@
-# VPS Security 5.2
+# VPS Security 6.0
 
-给单台 Linux VPS 用的防护工具。一个 Rust 程序管理 nftables、SSH 防护、在线名单和主机审计。无需管理账号或 Web 端口。
+给单台 Linux VPS 使用的 Rust 防护工具。默认只保护本机 SSH，保留终端菜单，按需打开私有 Web 控制台。已有网站、反向代理和容器的主机可以按入口扩大范围。
 
-**使用公钥登录**　打开 `sudo vps-security menu`，先看 **10 SSH自动防御**。如果提示“公钥记录 部分”，到 **12 → 6** 增强日志。安装时不会自动更改登录方式和日志级别。
+[安装](#一键安装) · [私有控制台](#打开私有控制台) · [排查误封](#我想做什么) · [紧急恢复](docs/troubleshooting.md) · [构建和 CI](docs/development.md)
 
 ## 一键安装
 
-**下方命令固定安装 [v5.2.0 正式版](https://github.com/baispig/vps-security/releases/tag/v5.2.0)。** 在使用 systemd 的 Linux 主机上打开 Bash，准备好 curl、系统 CA 和 sudo 或 root 权限。**保留当前 SSH 窗口**，并确认自己能打开第二条独立连接。
+**v6.0.0 候选版。下方命令在正式发布后可用。** 需要 Bash、curl、系统 CA、systemd 和 sudo 或 root。新格式独立部署，不迁移既有状态。安装器发现现有程序归属冲突会停止。先保留当前 SSH 窗口并确认有可用的管理控制台。
 
 ```bash
-(s=$(curl -qfsSL https://github.com/baispig/vps-security/releases/download/v5.2.0/install.sh) && bash -c "$s" --)
+(s=$(curl -qfsSL https://github.com/baispig/vps-security/releases/download/v6.0.0/install.sh) && bash -c "$s" --)
 ```
 
-默认保护本机入站，启用 AS31898 和双栈 Spamhaus DROP。整段 ASN 包含正常用户，公开网站建议[先观察或单独设置入口](docs/install.md)。默认不接管容器转发，不修改 SSH 登录方式。
+1. 首次启用只接管识别到的 SSH 入口。默认启用 SSH 限速和自动处罚，Spamhaus DROP 拦截，**AS31898 仅观察**。无法识别 SSH 会话且未指定端口时进入观察模式。
+2. 看到确认码后，**在 120 秒内新建独立 SSH 连接**并运行提示的确认命令。超时自动撤销。在原窗口可以运行 `sudo vps-security cancel`。
+3. 使用 `sudo vps-security health` 核验规则。运行 `sudo vps-security menu` 管理。要拦截整个 AS31898，在菜单 **22** 选择该来源并预览切换。整段 ASN 也包含正常用户。
 
-1. 看到确认码后，在 **120 秒内新建 SSH 连接**，执行屏幕打印的 `confirm` 命令。复用原连接的新标签页无法确认。
-2. 运行 `sudo vps-security health` 检查实际规则。没有确认会自动撤销。首次加载名单失败时防护未启用，修复网络后重跑原命令。
-3. 日常管理用 `sudo vps-security menu`。如果改错且还在等待确认，在原窗口运行 `sudo vps-security cancel`。
+[选择全主机防护、Docker、Podman 或离线部署](docs/install.md) · [保护范围和优先级](docs/policy.md) · [升级与卸载](docs/operations.md)
 
-[Docker、Podman、离线与校验](docs/install.md) · [误封与恢复](docs/troubleshooting.md) · [升级和卸载](docs/operations.md)
+## 打开私有控制台
+
+在服务器运行 `sudo vps-security web` 或在菜单首页输入 **W**。按照屏幕提示在电脑另开终端连接 SSH 隧道，浏览器打开本机地址，输入一次性配对码。VPS 不新增公网 Web 端口，无需域名、证书或 Node.js。
+
+控制台默认只读。管理模式允许预演限时封禁和按编号解封。变更 SSH、全局规则及紧急恢复请使用终端。[连接、权限与故障排查](docs/web.md)
 
 ## SSH 自动防御
 
@@ -26,7 +30,7 @@
 
 - **确认是否工作**　首页看日志监听、今日失败（UTC）、当前自动封禁与其中永久条数。运行 `sudo vps-security defense` 查看生效条件。全局或 SSH 入口仅观察时不会新增自动封禁。
 - **担心误封**　多人共用出口可在初装命令最后一个 `--` 后加 `--no-auto-ban`，保留限速。也可在菜单 **10 → 2** 选择最长 30 天的限时方案。
-- **已经误封**　在首页输入 IP 核对原因。**08** 可解封，**11** 可临时信任。暂停只阻止新处罚，不清除历史。
+- **已经误封**　在首页输入 IP 核对原因。**08** 可解封，**11** 可临时信任。暂停期间仍记录审计。恢复后只计算有效失败，既有处罚按原期限继续。
 
 [触发条件、例外和排查](docs/protection.md) · [安装选项](docs/install.md)
 
@@ -60,7 +64,7 @@
 | 只观察一个来源 | 22 来源与动作 | `sudo vps-security sources AS31898 observe` |
 | 查看登录异常检测规则 | 29 行为检测 | `sudo vps-security defense` |
 
-首页直接输入 IP 就能排查误封。也可键入 `网站`、`Podman`、`AS31898` 搜索，用方向键选择并按回车。`?` 打开帮助，`0` 退出。窄屏翻页时编号保持不变。[查看全部 40 个入口和键盘操作](docs/operations.md)
+首页输入 **W** 打开私有 Web 控制台，直接输入 IP 可以排查误封。也可键入 `网站`、`Podman`、`AS31898` 搜索，用方向键选择并按回车。`?` 打开帮助，`0` 退出。窄屏翻页时编号保持不变。[查看全部 40 个入口和键盘操作](docs/operations.md)
 
 ## 只封 SSH，保留网站访问
 
@@ -75,6 +79,8 @@
 只处理默认 22 或此前通过本工具设置的端口。使用 SELinux、自定义监听配置、端口转发或外部防火墙时，先看[适用条件与恢复步骤](docs/operations.md#更换-ssh-端口)。工具不会自动修改密码、密钥或云端防火墙。
 
 ## 只对网站放宽规则
+
+以下操作适用于已选择本机入站或容器模式，并已将 AS31898 设为拦截的主机。仅 SSH 模式不接管网站。
 
 1. 打开 `17 端口规则`。若已有规则，选择“按端口设置规则”。选“本机 TCP”，输入 `443`。
 2. 在来源列表中选择 AS31898 对应的编号，或输入 `AS31898`。已有其他例外时要一并选中。观察选项按回车保留。
@@ -92,13 +98,15 @@
 
 ## 大名单部署
 
-全局手工黑白名单合计最多 **100 万条**，单份策略文件最多 64 MiB。单地址按段组织，修改一个地址无需整体替换。批量加载网段时 nft 可能短时占用大量内存。整机测试在 3 GiB 客机加载 100 万条、在 512 MiB 客机加载 10 万条。小内存主机应先验证自己的规则规模。[百万条测试和内存口径](docs/development.md#百万条规则测试)
+静态黑白名单合计最多 100 万条。单个精确地址支持分块查询和增量更新。批量、网段、需远程确认的变更及增量压实会走完整事务。首次大批量加载先分批构建未生效的集合，核对后接入。更换已生效的整表仍需为数据副本和内核集合预留内存。
+
+请按主机内存和实际业务压测。单个进程的峰值不能代表整机用量。[测试场景和性能口径](docs/development.md)
 
 ## 进阶文档
 
 - [入口、来源与策略文件](docs/policy.md) 解释优先级、端口映射和预览摘要。
 - [日常操作](docs/operations.md) 涵盖封禁、加固、通知、历史和卸载。
 - [命令与状态](docs/reference.md) 说明核验范围、计数口径、日志与文件。
-- [构建、测试和 CI](docs/development.md) 区分原生架构、发行版容器与整机测试。[版本说明](docs/releases/v5.2.0.md)
+- [构建、测试和 CI](docs/development.md) 区分原生架构、发行版容器与整机测试。[版本说明](docs/releases/v6.0.0.md)
 
 面向 AMD64、ARM64 的 Debian、Ubuntu 和 openSUSE。实际可用性取决于内核、nftables、网络权限和对应平台测试结果。

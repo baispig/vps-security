@@ -77,8 +77,28 @@ probe(){
   if c nc -w 1 -z "$2" "$3"; then result=pass; else result=drop; fi
   if [[ "$1" != "$result" ]]; then echo "Expected $1 at $2:$3, got $result";exit 1;fi
 }
-# Simulate a local SSH listener with established traffic on port 8080.
-v init --mode docker --offline --ssh-port 8080
+# SSH-only coverage must leave a local site and a DNAT service reachable
+# from the same client, even when the source is in the global block list.
+v init --mode ssh --offline --ssh-port 8080
+v status | grep '"mode":"ssh"'
+for family in 4 6; do
+  if [[ $family == 4 ]]; then
+    dst=198.18.1.1; web=198.18.1.3; src=198.18.1.2
+  else
+    dst=2001:db8:1::1; web=2001:db8:1::3; src=2001:db8:1::2
+  fi
+  probe pass "$dst" 8080
+  v list block add "$src"
+  probe drop "$dst" 8080
+  probe pass "$web" 443
+  probe pass "$dst" 443
+  v check "$src" --port 443 | grep outside-scope
+  v check "$src" --port 443 --dnat | grep outside-scope
+  v list block del "$src"
+  probe pass "$dst" 8080
+  echo "PASS IPv$family SSH-only scope preserves local and forwarded sites"
+done
+v scope docker --ports 80,443 --commit
 # Exercise the rate meter against the synthetic SSH listener only.
 v profile standard --commit
 for family in 4 6;do
@@ -128,7 +148,7 @@ for family in 4 6; do
   received initial
   # Insert a fixture in this isolated namespace. New connections must be
   # denied at the SSH port only. The existing stream must still carry data.
-  nft "add element inet vps_guard5 auto$family { $src timeout 30s }"
+  nft "add element inet vps_guard6 auto$family { $src timeout 30s }"
   echo established >&3
   received established
   exec 3>&-
@@ -139,7 +159,7 @@ for family in 4 6; do
   v trust "$src" --for 30s
   probe pass "$dst" 8080
   v trust "$src" --revoke
-  nft "delete element inet vps_guard5 auto$family { $src }"
+  nft "delete element inet vps_guard6 auto$family { $src }"
   echo "PASS IPv$family established stream, SSH-only ban and temporary trust"
   v ssh-allow 192.0.2.99 --commit
   v check "$src" --port 8080 |grep '"reason":"ssh-allow"'
@@ -179,16 +199,37 @@ ip route add 11.12.13.2 dev left
 ip -6 route add 2606:4700:ffaa::2 dev left
 python3 - <<'PY'
 import hashlib,json,sqlite3,time
-with sqlite3.connect("/var/lib/vps-security-v5/state.db") as db:
+with sqlite3.connect("/var/lib/vps-security-v6/state.db") as db:
     def store(k,nets):
         t=int(time.time())
-        raw=json.dumps(dict(fetched=t,published=t,nets=nets,credit="test fixture"),separators=(',',':'))
+        raw=json.dumps(dict(fetched=t-120,published=t-120,nets=nets,credit="test fixture"),separators=(',',':'))
         db.execute("INSERT OR REPLACE INTO kv VALUES(?,?,?)",("feed-"+k,raw,hashlib.sha256(raw.encode()).hexdigest()))
     store('AS31898',['11.12.13.0/24','2606:4700:ffaa::/48'])
     store('DROP4',['11.12.13.3/32'])
     store('DROP6',['2606:4700:ffaa::3/128'])
 PY
 v online --commit
+# Advance just the cached metadata. Recreating identical chains would change
+# their handles; verify those handles and the existing counters stay intact.
+python3 - "$bin" <<'PY'
+import hashlib,json,sqlite3,subprocess,sys
+def snapshot():
+    return subprocess.check_output(["nft","-a","list","table","inet","vps_guard6"])
+before = snapshot()
+db = sqlite3.connect("/var/lib/vps-security-v6/state.db")
+feed = json.loads(db.execute("SELECT val FROM kv WHERE key='feed-AS31898'").fetchone()[0])
+for _ in range(100):
+    feed["fetched"] += 1
+    raw = json.dumps(feed,separators=(',',':'))
+    with db:
+        db.execute("UPDATE kv SET val=?,sha=? WHERE key='feed-AS31898'",
+                   (raw, hashlib.sha256(raw.encode()).hexdigest()))
+    reply = json.loads(subprocess.check_output([sys.argv[1],"--json","refresh"]))
+    assert reply["unchanged"] and reply["metadata_only"] and not reply["pending"], reply
+db.close()
+assert snapshot() == before
+print("PASS 100 feed metadata updates preserve nftables handles and counters")
+PY
 v service host/tcp/443 --skip AS31898 --commit
 v service dnat/tcp/443 --skip AS31898 --commit
 v service host/udp/443 --observe on --commit
@@ -276,7 +317,7 @@ generation=$(v status |python3 -c 'import json,sys;print(json.load(sys.stdin)["g
 python3 - "$tmp/rules.toml" "$generation" <<'PY'
 import sys
 with open(sys.argv[1],"w") as f:
-    print(f"schema=5\nbase_generation={int(sys.argv[2])}\nprofile='light'\nasns=[]\ndrop_feed=false\nblock=[",file=f)
+    print(f"schema=6\nbase_generation={int(sys.argv[2])}\nprofile='light'\nmode='host'\nasns=[]\nwatch_sources=[]\ndrop_feed=false\nblock=[",file=f)
     for n in range(65536):
         print(f'"10.10.{n//256}.{n%256}/32","2001:db8::{n:x}/128",',file=f)
     print('"198.18.1.2/32","2001:db8:1::2/128"]',file=f)

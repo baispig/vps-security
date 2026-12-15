@@ -5,22 +5,22 @@ set -euo pipefail
 umask 077
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 repo=baispig/vps-security
-tag=v5.2.0
+tag=v6.0.0
 commit=UNSET
 proof=UNSET
 sha_x86_64=UNSET
 sha_aarch64=UNSET
 bin=/usr/local/sbin/vps-security
-tmp='' stage='' prefix='' mode=host port='' binary=''
+tmp='' stage='' prefix='' mode=ssh port='' binary=''
 observe=0 offline=0 heal=0 no_auto_ban=0 check=0 mode_set=0
 
 usage() {
   cat <<'HELP'
 VPS Security 安装助手
-  默认保护本机入站，启用 AS31898 和 Spamhaus DROP。新策略须在 120 秒内确认。
+  默认只保护 SSH，AS31898 先观察，Spamhaus DROP 拦截。新策略须在 120 秒内确认。
   --check                   只检查系统、架构和已有程序，不安装
   --observe                 只统计命中，暂不拦截
-  --mode host|docker|podman|auto  容器模式额外保护 TCP DNAT 80 / 443
+  --mode ssh|host|docker|podman|auto  容器模式额外保护 TCP DNAT 80 / 443
   --ssh-port 2222           指定服务器实际 SSH 端口，默认从 SSH 连接读取
   --no-auto-ban             暂停 SSH 自动封禁，保留限速，适合共享登录出口
   --offline                 初始化不取在线名单，单独使用时仍需下载程序
@@ -61,7 +61,7 @@ platform() {
     aarch64) expected=$sha_aarch64 ;;
     *) die "架构 $arch 暂不支持，请使用 AMD64 或 ARM64。" ;;
   esac
-  [[ $expected =~ ^[0-9a-f]{64}$ && $commit =~ ^[0-9a-f]{40}$ && $tag =~ ^v5\.[0-9]+\.[0-9]+(-rc\.[1-9][0-9]*)?$ ]] ||
+  [[ $expected =~ ^[0-9a-f]{64}$ && $commit =~ ^[0-9a-f]{40}$ && $tag =~ ^v6\.[0-9]+\.[0-9]+(-rc\.[1-9][0-9]*)?$ ]] ||
     die '这是未生成的安装模板。请使用正式发布的 install.sh。'
   file="vps-security-$arch-linux-musl"
   for tool in sha256sum systemctl mktemp; do
@@ -141,7 +141,7 @@ deploy() {
 }
 show_scope() {
   local data=$1 kind ssh_port
-  [[ $data =~ \"mode\":\"(host|docker|podman)\" ]] || return 0
+  [[ $data =~ \"mode\":\"(ssh|host|docker|podman)\" ]] || return 0
   kind=${BASH_REMATCH[1]}
   [[ $data =~ \"ssh\":([0-9]+) ]] || return 0
   ssh_port=${BASH_REMATCH[1]}
@@ -154,6 +154,7 @@ show_scope() {
     printf '保留 %s 模式，未按 %s 重新配置。\n' "$kind" "$mode"
     printf '预览切换范围  %s%s scope %s\n' "$prefix" "$bin" "$mode"
   fi
+  if [[ $kind == ssh ]]; then echo "仅保护本机 SSH，不接管网站和容器入口。"; fi
   if [[ $kind == host ]]; then echo '本机入站模式，未覆盖容器 DNAT 转发。'; fi
   if (( observe )) && [[ $data != *'"firewall":"observe"'* ]]; then
     printf '当前没有切换到观察模式。切换请用  %s%s observe on --commit\n' "$prefix" "$bin"
@@ -203,7 +204,7 @@ main() {
       --mode)
         mode=${2:-}
         mode_set=1
-        case "$mode" in host|docker|podman|auto) ;; *) die '请指定 --mode host、docker、podman 或 auto。' ;; esac
+        case "$mode" in ssh|host|docker|podman|auto) ;; *) die '请指定 --mode ssh、host、docker、podman 或 auto。' ;; esac
         shift ;;
       --ssh-port)
         port=${2:-}
@@ -236,6 +237,12 @@ main() {
   if [[ -f $bin ]]; then
     verify_build "$bin"
     status
+    if [[ $state == *'"interrupted_install":true'* ]]; then
+      echo '发现未完成的安装，先恢复并重新校验。'
+      as_root "$bin" --json install >/dev/null
+      verify_build "$bin"
+      status
+    fi
     if [[ $state == *'"configured":true'* ]]; then
       echo '已安装。保留原配置，未下载、重装或重启服务。'
       if [[ $state == *'"confirmation_code":"'* ]]; then show_pending "$state"; return; fi
@@ -263,6 +270,7 @@ main() {
     printf '正在安装程序和 systemd 服务…\n'
     deploy
   fi
+  if [[ $mode == ssh ]]; then echo "仅保护本机 SSH，不接管网站和容器入口。"; fi
   local args=(init --safe --mode "$mode")
   if (( observe )); then echo '即将启用观察模式，不会拦截流量。'
   else echo '即将启用入站拦截。请保留 SSH 窗口，未确认会自动回滚。'; fi

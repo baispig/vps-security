@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Run ONLY in the disposable Ubuntu cloud-init guest with the test operator.
 set -euo pipefail
-[[ $(cat /var/lib/cloud/data/instance-id) == vps-security-500 && $(id -un) == lab ]]
+[[ $(cat /var/lib/cloud/data/instance-id) == vps-security-600 && $(id -un) == lab ]]
 umask 077
 v(){ sudo --preserve-env=SSH_CONNECTION /usr/local/sbin/vps-security --json "$@"; }
 sudo sshd -T | grep '^loglevel VERBOSE$'
@@ -54,7 +54,7 @@ wait_events(){
 probe -i "$PWD/untrusted" -i "$PWD/accepted"
 wait_events 1
 v events --kind new_key | grep -q '192.0.2.2/32'
-sudo systemctl restart vps-security-journal.service
+sudo systemctl restart vps-security-v6-journal.service
 if probe -i "$PWD/untrusted"; then exit 1; fi
 wait_events 2
 v logins | python3 -c '

@@ -1,11 +1,12 @@
 [package]
 name = "vps-security"
-version = "5.2.0"
+version = "6.0.0"
 edition = "2024"
 rust-version = "1.91"
 publish = false
 
 [dependencies]
+httparse = "1"
 anyhow = "1"
 clap = { version = "4.5", features = ["derive"] }
 serde = {version = "1",features = ["derive"]}

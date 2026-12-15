@@ -1,12 +1,16 @@
 name: Rust CI
 on:
   push:
-    branches: [v5, 'v5.*', main]
+    branches: [v6, 'v6.*', main]
   pull_request:
   workflow_dispatch:
   workflow_call:
 permissions:
   contents: read
+concurrency:
+  # Superseded branch/PR builds can stop. Never interrupt a tag's release gate.
+  group: rust-checks-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: '0'
@@ -24,7 +28,8 @@ jobs:
           rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt,clippy
           rustup default "$RUST_VERSION"
           for f in tests/*.sh scripts/*.sh; do bash -n "$f"; done
-          shellcheck scripts/*.sh tests/installer.sh tests/boot.sh tests/runtime.sh tests/ssh_keys.sh
+          shellcheck scripts/*.sh tests/installer.sh tests/boot.sh tests/runtime.sh tests/ssh_keys.sh tests/container.sh
+          PYTHONPYCACHEPREFIX="$RUNNER_TEMP/python-cache" python3 -m compileall -q tests
           bash tests/installer.sh
           python3 tests/docs.py
           cargo fmt --all --check
@@ -38,7 +43,7 @@ jobs:
           testbin=$(cargo test --locked --no-run --message-format=json | jq -r 'select(.profile.test == true and .executable != null and .target.name == "vps-security") | .executable' | head -1)
           sudo env VPS_ISOLATED=yes unshare --net --mount --propagation private bash -ec '
             mount -t tmpfs tmpfs /var/lib
-            mkdir -m 700 /var/lib/vps-security-v5
+            mkdir -m 700 /var/lib/vps-security-v6
             "$1" --ignored --nocapture
           ' kernel "$testbin"
   audit:
@@ -88,21 +93,46 @@ jobs:
           chmod +x "$file"
           "$file" --version
           "$file" template
+          sudo python3 tests/web.py "$file"
+          sudo python3 tests/deploy.py "$file"
           sudo bash tests/traffic.sh "$file"
           sudo bash tests/regression.sh "$file"
           sudo env VPS_RULES=1000000 VPS_BENCH=1 bash tests/regression.sh "$file" | tee bench.json
           sudo env VPS_RULES=1000000 VPS_BENCH=1 VPS_MIXED=1 bash tests/regression.sh "$file" | tee bench-mixed.json
           python3 - <<'PY'
-          import json
+          import json, os
+          ops = ("remove", "add", "check", "ban", "unban")
+          reports = []
           for path in ("bench.json","bench-mixed.json"):
-              r=json.load(open(path))
+              with open(path) as f:
+                  reports.append(json.load(f))
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+              print("## Million-rule checks on", os.environ["ARCH"], file=f)
+              for r in reports:
+                  print(f"\n### {r['fixture']} · {r['verified_rules']:,} entries\n", file=f)
+                  print(f"Apply {r['apply_ms']/1000:.2f} s · max child RSS "
+                        f"{r['load_child_peak_kib']/1024:.1f} MiB · monitor RSS "
+                        f"{r['monitor_kib']/1024:.1f} MiB\n", file=f)
+                  print("| Operation | N | P50 ms | P95 ms | P99 ms |", file=f)
+                  print("| --- | ---: | ---: | ---: | ---: |", file=f)
+                  for op in (*ops,"status","concurrent_ban"):
+                      m = r[op]
+                      print(f"| {op} | {m['samples']} | {m['median_ms']} | "
+                            f"{m['p95_ms']} | {m['p99_ms']} |", file=f)
+          for r in reports:
               assert r["rules"] == r["verified_rules"] == 1_000_000
-              assert r["status"]["samples"] == 50 and r["remove"]["samples"] == 8
-              assert r["monitor"]["samples"] == 3 and r["load_child_peak_kib"] > 0
+              assert r["status"]["samples"] >= 100
+              for op in ops:
+                  assert r[op]["samples"] >= 100
+                  assert 0 < r[op]["median_ms"] <= r[op]["p95_ms"] <= r[op]["p99_ms"]
+                  assert r[op]["p95_ms"] < 500, (r["fixture"], op, r[op])
+              assert r["monitor"]["samples"] == 3
+              assert 0 < r["load_child_peak_kib"] < 512 * 1024, r["load_child_peak_kib"]
               assert r["concurrent_ban"]["samples"] >= 200
-              assert r["monitor_kib"] < 65536
+              assert 0 < r["monitor_kib"] < 64 * 1024, r["monitor_kib"]
           PY
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: ${{ !cancelled() && hashFiles('bench*.json') != '' }}
         with:
           name: performance-${{ matrix.arch }}
           path: bench*.json
@@ -117,7 +147,17 @@ jobs:
       fail-fast: false
       matrix:
         arch: [x86_64, aarch64]
-        image: ["debian:12", "debian:13", "ubuntu:22.04", "ubuntu:24.04", "ubuntu:26.04", "opensuse/leap:16.0", "opensuse/leap:16.1"]
+        image:
+          - debian:12
+          - debian:13
+          - debian:forky
+          - ubuntu:22.04
+          - ubuntu:24.04
+          - ubuntu:26.04
+          - ubuntu:26.10
+          - opensuse/leap:16.0
+          - opensuse/leap:16.1
+          - opensuse/tumbleweed:latest
     runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     timeout-minutes: 15
     steps:
@@ -135,47 +175,51 @@ jobs:
         run: |
           test "$ARCH" = "$(uname -m)"
           chmod +x "dist/vps-security-$ARCH-linux-musl"
+          docker pull "$IMAGE"
+          docker image inspect --format '{{index .RepoDigests 0}} {{.Architecture}}' "$IMAGE"
           docker run --rm --cap-add NET_ADMIN -e VPS_ISOLATED=yes \
             -v "$PWD/dist/vps-security-$ARCH-linux-musl:/bin/vps-security:ro" \
             -v "$PWD/tests:/suite:ro" "$IMAGE" sh /suite/container.sh
   systemd:
-    name: systemd (${{ matrix.distro }}, ${{ matrix.arch }}, ${{ matrix.runtime || matrix.small && '512MiB' || matrix.large && '3GiB' || 'standard' }})
+    name: systemd (${{ matrix.distro }} ${{ matrix.version }}, ${{ matrix.runtime || matrix.small && '512MiB' || matrix.large && '3GiB' || '1GiB' }})
     needs: build
     runs-on: ubuntu-24.04
-    timeout-minutes: ${{ matrix.arch == 'aarch64' && 60 || 45 }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         include:
-          - {distro: debian, arch: x86_64}
-          - {distro: opensuse, arch: x86_64}
-          - {distro: ubuntu, arch: x86_64, small: '1'}
-          - {distro: ubuntu, arch: x86_64, large: '1'}
-          - {distro: ubuntu, arch: x86_64, runtime: docker}
-          - {distro: ubuntu, arch: x86_64, runtime: podman}
+          - {distro: debian, version: '12'}
+          - {distro: debian, version: '13'}
+          - {distro: opensuse, version: '16.0'}
+          - {distro: opensuse, version: '16.1'}
+          - {distro: ubuntu, version: '24.04', small: '1'}
+          - {distro: ubuntu, version: '24.04', large: '1'}
+          - {distro: ubuntu, version: '24.04', runtime: docker}
+          - {distro: ubuntu, version: '24.04', runtime: podman}
+          - {distro: ubuntu, version: '26.04'}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
-          name: binary-${{ matrix.arch }}
+          name: binary-x86_64
           path: dist
       - name: Test boot recovery via two independent SSH connections in a disposable VM
         env:
           VPS_LARGE: ${{ matrix.large }}
           VPS_SMALL: ${{ matrix.small }}
           VPS_RUNTIME: ${{ matrix.runtime }}
-          ARCH: ${{ matrix.arch }}
+          VPS_GUEST_VERSION: ${{ matrix.version }}
           DISTRO: ${{ matrix.distro }}
         run: |
+          test "$(uname -m)" = x86_64
           sudo apt-get -qq update
-          packages=(qemu-system-x86)
-          if [[ $ARCH == aarch64 ]]; then packages=(qemu-system-arm qemu-efi-aarch64); fi
-          sudo apt-get install -y -qq --no-install-recommends "${packages[@]}" qemu-utils cloud-image-utils genisoimage
-          binary=dist/vps-security-$ARCH-linux-musl
-          if [[ $ARCH == "$(uname -m)" && -c /dev/kvm ]]; then
-            sudo env VPS_RUNTIME="$VPS_RUNTIME" VPS_SMALL="$VPS_SMALL" VPS_LARGE="$VPS_LARGE" setpriv --reuid="$(id -u)" --regid="$(id -g)" --groups="$(stat -c %g /dev/kvm)" --no-new-privs bash tests/boot.sh "$binary" "$DISTRO"
+          sudo apt-get install -y -qq --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils genisoimage
+          binary=dist/vps-security-x86_64-linux-musl
+          if [[ -c /dev/kvm ]]; then
+            sudo env VPS_GUEST_VERSION="$VPS_GUEST_VERSION" VPS_RUNTIME="$VPS_RUNTIME" VPS_SMALL="$VPS_SMALL" VPS_LARGE="$VPS_LARGE" setpriv --reuid="$(id -u)" --regid="$(id -g)" --groups="$(stat -c %g /dev/kvm)" --no-new-privs bash tests/boot.sh "$binary" "$DISTRO"
           else
-            VPS_GUEST_ARCH="$ARCH" bash tests/boot.sh "$binary" "$DISTRO"
+            bash tests/boot.sh "$binary" "$DISTRO"
           fi

@@ -359,6 +359,7 @@ enum Choice {
     Run(Task),
     Pending(bool),
     Help,
+    Web,
     Refresh,
     Exit,
 }
@@ -437,6 +438,18 @@ pub fn menu(db: &Db, lang: &str) -> Result<()> {
             Choice::Exit => return Ok(()),
             Choice::Refresh => continue,
             Choice::Help => console.help(),
+            Choice::Web => {
+                console.heading(console.tr("私有 Web 控制台", "Private web console"));
+                let mut cmd = Command::new(&console.exe);
+                cmd.arg("web");
+                if console.confirm(console.tr(
+                    "允许短时 IP 管理？需经已验证的 SSH 连接，默认只读。",
+                    "Allow temporary IP changes? Requires verified SSH. Default read-only.",
+                ))? {
+                    cmd.arg("--manage");
+                }
+                cmd.status()?;
+            }
             _ => {
                 let result = match selected {
                     Choice::Run(task) => {

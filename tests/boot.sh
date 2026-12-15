@@ -4,6 +4,7 @@ set -euo pipefail
 [[ $EUID != 0 ]] || { echo "Run as an ordinary user"; exit 1; }
 bin=$(realpath "$1")
 menu_script=$(realpath "$(dirname "$0")/menu_ssh.py")
+web_script=$(realpath "$(dirname "$0")/web.py")
 key_script=$(realpath "$(dirname "$0")/ssh_keys.sh")
 runtime_script=$(realpath "$(dirname "$0")/runtime.sh")
 installer=$(realpath "$(dirname "$0")/../scripts/install.sh")
@@ -14,13 +15,22 @@ case "$arch" in
  aarch64) machine=(-machine virt -bios /usr/share/qemu-efi-aarch64/QEMU_EFI.fd); suffix=arm64; [[ "$distro" == ubuntu ]] ;;
  *) exit 2;;
 esac
+case "$distro:${VPS_GUEST_VERSION:-}" in
+  ubuntu:|ubuntu:24.04) release=24.04; codename=noble ;;
+  ubuntu:26.04) release=26.04; codename=resolute ;;
+  debian:12) release=12; codename=bookworm ;;
+  debian:|debian:13) release=13; codename=trixie ;;
+  opensuse:|opensuse:16.0) release=16.0 ;;
+  opensuse:16.1) release=16.1 ;;
+  *) echo "Unknown guest release" >&2; exit 2 ;;
+esac
 local_image=${3:-}
 lab=$(mktemp -d)
 cd "$lab"
 cleanup(){
   if [[ $? != 0 && -n ${vm:-} ]];then
     tail -15 console.log || true
-    guest 'sudo journalctl -b -u ssh.service -u sshd.service -u vps-security-boot.service -u nftables.service -u firewalld.service --no-pager |tail -40; sudo systemctl --failed --no-pager; sudo nft list tables' || true
+    guest 'sudo journalctl -b -u ssh.service -u sshd.service -u vps-security-v6-boot.service -u nftables.service -u firewalld.service --no-pager |tail -40; sudo systemctl --failed --no-pager; sudo nft list tables' || true
   fi
   if [[ -n ${vm:-} ]]; then kill "$vm" 2>/dev/null || true;wait "$vm" || true;fi
   rm -f -- key key.pub hosts hosts.old user-data meta-data port port2 sums root.img seed.img console.log base.img
@@ -31,15 +41,16 @@ trap 'echo "Guest test failed at line $LINENO (exit $?)" >&2' ERR
 umask 077
 if [[ -z $local_image ]];then
 case "$distro" in
-  ubuntu) url=https://cloud-images.ubuntu.com/noble/current; image=noble-server-cloudimg-$suffix.img; algo=sha256; sums=SHA256SUMS;;
-  debian) url=https://cloud.debian.org/images/cloud/trixie/latest; image=debian-13-genericcloud-amd64.qcow2;algo=sha512;sums=SHA512SUMS;;
-  opensuse) url=https://download.opensuse.org/distribution/leap/16.0/appliances; image=Leap-16.0-Minimal-VM.x86_64-Cloud.qcow2;algo=sha256;sums=$image.sha256;;
+  ubuntu) url=https://cloud-images.ubuntu.com/$codename/current; image=$codename-server-cloudimg-$suffix.img; algo=sha256; sums=SHA256SUMS;;
+  debian) url=https://cloud.debian.org/images/cloud/$codename/latest; image=debian-$release-genericcloud-amd64.qcow2;algo=sha512;sums=SHA512SUMS;;
+  opensuse) url=https://download.opensuse.org/distribution/leap/$release/appliances; image=Leap-$release-Minimal-VM.x86_64-Cloud.qcow2;algo=sha256;sums=$image.sha256;;
   *) exit 2;;
 esac
 fetch(){ curl -4 --retry-all-errors --retry 3 --max-time 400 -fLsS --proto '=https' --proto-redir '=https' "$url/$1" -o "$2"; }
 fetch "$sums" sums
 sum=$(awk -v f="$image" '$2==f || $2=="*"f {print $1}' sums)
 [[ "$sum" =~ ^[a-f0-9]{64,128}$ ]]
+echo "Guest image $image $algo $sum"
 fetch "$image" base.img
 echo "$sum  base.img" | "${algo}sum" --check --strict
 else
@@ -63,7 +74,7 @@ disable_root: true
 package_update: false
 package_upgrade: false
 EOF
-echo 'instance-id: vps-security-500' > meta-data
+echo 'instance-id: vps-security-600' > meta-data
 cloud-localds seed.img user-data meta-data
 qemu-img create -q -f qcow2 -F qcow2 -b "$lab/base.img" root.img 7G
 python3 - <<'PY' >port
@@ -127,16 +138,18 @@ hash=$(sha256sum < "$bin")
 # GitHub artifact downloads do not preserve the executable bit. Probe the
 # executable copy in the guest, exactly where it will be installed.
 version=$(guest './vps --version')
-[[ $version =~ ^vps-security[[:space:]]5[.][0-9]+[.][0-9]+$ ]]
+[[ $version =~ ^vps-security[[:space:]]6[.][0-9]+[.][0-9]+$ ]]
 # Local binaries have no release signature. Exercise the fail-closed path
 # first, then stub only that call in the disposable offline test installer.
 sed -e "s/^commit=.*/commit=1111111111111111111111111111111111111111/" -e "s/^tag=.*/tag=v${version#* }/" -e "s/^sha_$arch=.*/sha_$arch=${hash%% *}/" "$installer" | guest 'cat >installer'
-guest "bash -se -- $arch" <<'GUEST'
+guest "bash -se -- $arch $distro $release" <<'GUEST'
 set -euo pipefail
 echo "Guest architecture $(uname -m)"
 test "$(uname -m)" = "$1"
 source /etc/os-release
 echo "$PRETTY_NAME"
+[[ $ID == "$2" || ( $2 == opensuse && $ID == opensuse-leap ) ]]
+test "$VERSION_ID" = "$3"
 sudo cloud-init status --wait || [[ $? == 2 ]]
 v(){ sudo --preserve-env=SSH_CONNECTION /usr/local/sbin/vps-security --json "$@"; }
 bash installer --check --binary ./vps
@@ -146,14 +159,14 @@ grep -q Sigstore invalid-proof
 test ! -e /usr/local/sbin/vps-security
 sed -i 's/^  *verify_build ".*/  :/' installer
 # Conflicts must stop before any unrelated unit is touched.
-test ! -e /etc/systemd/system/vps-security-boot.service
-echo isolated-foreign-marker | sudo tee /etc/systemd/system/vps-security-boot.service >/dev/null
+test ! -e /etc/systemd/system/vps-security-v6-boot.service
+echo isolated-foreign-marker | sudo tee /etc/systemd/system/vps-security-v6-boot.service >/dev/null
 if bash installer --binary ./vps --offline >conflict 2>&1;then exit 1;fi
 grep -Eq 'unmanaged|已存在' conflict
-grep -Fxq isolated-foreign-marker /etc/systemd/system/vps-security-boot.service
-sudo rm -- /etc/systemd/system/vps-security-boot.service
+grep -Fxq isolated-foreign-marker /etc/systemd/system/vps-security-v6-boot.service
+sudo rm -- /etc/systemd/system/vps-security-v6-boot.service
 test ! -e /usr/local/sbin/vps-security
-bash installer --binary ./vps --offline >pending
+bash installer --binary ./vps --offline --mode host >pending
 sed -nE 's/.* confirm ([0-9a-f]{12}) .*/\1/p' pending >code
 [[ -s code ]]
 if v confirm "$(cat code)";then exit 1;fi
@@ -161,7 +174,7 @@ if [[ -f menu_ssh.py ]];then sudo --preserve-env=SSH_CONNECTION python3 menu_ssh
 bash installer >repeat
 grep -q " confirm $(cat code) " repeat
 GUEST
-guest "bash -se -- $ram" <<'GUEST'
+guest 'bash -se' <<'GUEST'
 set -euo pipefail
 v(){ sudo --preserve-env=SSH_CONNECTION /usr/local/sbin/vps-security --json "$@"; }
 if v confirm invalid;then exit 1;fi
@@ -173,12 +186,47 @@ fi
 v health
 v defense | grep '"journal_active":true' | grep '"guard":true' | grep '"rate":true' | grep '"slow":"block"' | grep '"permanent_after":5'
 echo "PASS recommended SSH defense with live journal service"
-pid=$(sudo systemctl show -p MainPID vps-security-journal.service)
+pid=$(sudo systemctl show -p MainPID vps-security-v6-journal.service)
 bash installer --mode docker --observe >repeat
 grep -q 'scope docker' repeat
 grep -q 'observe on' repeat
-test "$pid" = "$(sudo systemctl show -p MainPID vps-security-journal.service)"
+test "$pid" = "$(sudo systemctl show -p MainPID vps-security-v6-journal.service)"
 v status |grep '"mode":"host"' |grep '"generation":1'
+GUEST
+# The temporary guest starts with no custom services or list entries. Make
+# each change and its confirmation over two independent SSH transports.
+if [[ $distro == ubuntu && $arch == x86_64 ]];then
+  guest 'cat >web.py' < "$web_script"
+  web_scope(){
+    guest "bash -se -- $1" <<'GUEST'
+set -euo pipefail
+v(){ sudo --preserve-env=SSH_CONNECTION /usr/local/sbin/vps-security --json "$@"; }
+v scope "$1" --commit | grep '"pending":true' | sed -nE 's/.*"confirmation_code":"([0-9a-f]{12})".*/\1/p' >web-code
+test -s web-code
+GUEST
+    guest "bash -se -- $1" <<'GUEST'
+set -euo pipefail
+v(){ sudo --preserve-env=SSH_CONNECTION /usr/local/sbin/vps-security --json "$@"; }
+v confirm "$(cat web-code)"
+rm -f -- web-code
+v status | grep -F "\"mode\":\"$1\"" | grep '"pending_until":null' | grep '"firewall":"enforce"'
+v health | grep '"ok":true'
+GUEST
+  }
+  web_scope ssh
+  guest 'bash -se' <<'GUEST'
+set -euo pipefail
+test "$(cat /var/lib/cloud/data/instance-id)" = vps-security-600
+test ! -e /run/vps6-guest-lab
+sudo install -m 0600 /dev/null /run/vps6-guest-lab
+trap 'sudo rm -f -- /run/vps6-guest-lab' EXIT
+sudo --preserve-env=SSH_CONNECTION python3 web.py /usr/local/sbin/vps-security --guest
+GUEST
+  web_scope host
+fi
+guest "bash -se -- $ram" <<'GUEST'
+set -euo pipefail
+v(){ sudo --preserve-env=SSH_CONNECTION /usr/local/sbin/vps-security --json "$@"; }
 v list allow add 192.0.2.29,192.0.2.30 | grep '"pending":false'
 v list block add 198.51.100.22 198.51.100.23 | grep '"pending":true'
 if [[ -f menu_ssh.py ]];then
@@ -212,7 +260,7 @@ else
   v service host/udp/443 --observe on --commit |grep '"pending":true'
 fi
 v check 192.0.2.51 --udp |grep '"observe":true'
-sudo systemctl restart vps-security-recovery.service --no-block
+sudo systemctl restart vps-security-v6-recovery.service --no-block
 for _ in {1..48}; do
   if v status |grep -q '"pending_until":null'; then break; fi
   sleep 3
@@ -240,21 +288,21 @@ wait_boot "$previous"
 guest 'bash -se' <<'GUEST'
 set -euo pipefail
 v(){ sudo --preserve-env=SSH_CONNECTION /usr/local/sbin/vps-security --json "$@"; }
-sudo systemctl show -p Result -p ExecMainStatus -p ExecMainStartTimestamp vps-security-boot.service
-test "$(sudo systemctl show -p Result --value vps-security-boot.service)" = success
+sudo systemctl show -p Result -p ExecMainStatus -p ExecMainStartTimestamp vps-security-v6-boot.service
+test "$(sudo systemctl show -p Result --value vps-security-v6-boot.service)" = success
 v status | grep 'rolled_back' | grep '"pending_until":null'
 if ! v health; then
   date +%s
   v bans
-  sudo nft list set inet vps_guard5 manual4
-  sudo journalctl -b -u vps-security-boot -u vps-security-monitor -u systemd-timesyncd --no-pager | tail -25
+  sudo nft list set inet vps_guard6 manual4
+  sudo journalctl -b -u vps-security-v6-boot -u vps-security-v6-monitor -u systemd-timesyncd --no-pager | tail -25
   exit 1
 fi
 v bans | grep '192.0.2.88'
 v check 192.0.2.77 --port 22 | grep '"reason":"service-block"'
 v check 192.0.2.77 --port 443 | grep '"decision":"no-match"'
 echo "PASS permanent SSH-only block survived guest reboot"
-sudo systemctl start vps-security-monitor
+sudo systemctl start vps-security-v6-monitor
 /usr/local/sbin/vps-security --json status | grep '"expired":false'
 GUEST
 if [[ $distro == ubuntu || $distro == debian ]];then
@@ -346,7 +394,7 @@ GUEST
 import socket,subprocess
 from pathlib import Path
 dropin=Path("/etc/ssh/sshd_config.d/00-vps-security-port.conf")
-assert Path("/var/lib/cloud/data/instance-id").read_text().strip()=="vps-security-500"
+assert Path("/var/lib/cloud/data/instance-id").read_text().strip()=="vps-security-600"
 with socket.socket() as server:
     server.bind(("127.0.0.1",22442))
     server.listen()
@@ -397,7 +445,7 @@ for _ in {1..49};do
   if sudo /usr/local/sbin/vps-security --json status |grep -q '"pending_until":null';then exit 0;fi
   sleep 3
 done
-sudo journalctl -b -u vps-security-recovery.service -n 20 --no-pager
+sudo journalctl -b -u vps-security-v6-recovery.service -n 20 --no-pager
 exit 1
 GUEST
     verify_port 22
@@ -432,12 +480,12 @@ set -euo pipefail
 v(){ sudo --preserve-env=SSH_CONNECTION /usr/local/sbin/vps-security --json "$@"; }
 v uninstall --confirm --purge
 test ! -e /usr/local/sbin/vps-security
-test ! -e /etc/systemd/system/vps-security-boot.service
-if sudo nft list tables | grep -q vps_guard5;then exit 1;fi
-leftover=$(sudo find /var/lib/vps-security-v5 -mindepth 1 -print -quit)
+test ! -e /etc/systemd/system/vps-security-v6-boot.service
+if sudo nft list tables | grep -q vps_guard6;then exit 1;fi
+leftover=$(sudo find /var/lib/vps-security-v6 -mindepth 1 -print -quit)
 if [[ -n $leftover ]];then echo "unexpected file after purge: $leftover";exit 1;fi
 if sudo systemctl --failed --no-legend |grep -q vps-security;then
-  sudo journalctl -b -u vps-security-recovery -u vps-security-monitor -u vps-security-refresh --no-pager |tail -40
+  sudo journalctl -b -u vps-security-v6-recovery -u vps-security-v6-monitor -u vps-security-v6-refresh --no-pager |tail -40
   exit 1
 fi
 echo 'PASS fresh SSH, recovery at boot, TTL, monitor and purge'

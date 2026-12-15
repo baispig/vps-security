@@ -2,7 +2,7 @@ use crate::*;
 const BIN: &str = "/usr/local/sbin/vps-security";
 const OLD: &str = "/usr/local/sbin/.vps-security.previous";
 const UNIT: &str = "/etc/systemd/system";
-const MARK: &str = "# VPS Security 5 managed unit\n";
+const MARK: &str = "# VPS Security 6 managed unit\n";
 const ENABLED: [&str; 5] = [
     "boot.service",
     "recovery.path",
@@ -30,12 +30,12 @@ fn units() -> Vec<(String, String)> {
         let after = if boot {
             "local-fs.target systemd-sysctl.service soft-reboot-cleanup.service nftables.service ufw.service firewalld.service"
         } else {
-            "vps-security-boot.service network.target"
+            "vps-security-v6-boot.service network.target"
         };
         let ordering = if boot {
             "DefaultDependencies=no\nWants=network-pre.target\nBefore=network-pre.target shutdown.target\nConflicts=shutdown.target\n"
         } else if name == "recovery" {
-            "StartLimitIntervalSec=0\nConditionPathExists=/var/lib/vps-security-v5/recover\n"
+            "StartLimitIntervalSec=0\nConditionPathExists=/var/lib/vps-security-v6/recover\n"
         } else {
             ""
         };
@@ -67,13 +67,13 @@ fn units() -> Vec<(String, String)> {
             "yes"
         };
         let runtime = if name == "monitor" {
-            "RuntimeDirectory=vps-security-v5\nRuntimeDirectoryMode=0755\nRuntimeDirectoryPreserve=yes\n"
+            "RuntimeDirectory=vps-security-v6\nRuntimeDirectoryMode=0755\nRuntimeDirectoryPreserve=yes\n"
         } else {
             ""
         };
         let cmdline = format!("{BIN} {cmd}");
         let service = format!(
-            "{MARK}[Unit]\nDescription=VPS Security {name}\n{ordering}After={after}\nOnFailure=vps-security-failure.service\nConditionPathExists={BIN}\n[Service]\nType={kind}\nExecStart={cmdline}\nNoNewPrivileges=yes\nPrivateTmp=yes\nProtectHome={protect}\nProtectSystem=strict\nReadWritePaths={ROOT}{writable}\nProtectClock=yes\nProtectKernelModules=yes\nProtectKernelLogs=yes\nProtectControlGroups=yes\nRestrictSUIDSGID=yes\nRestrictRealtime=yes\nLockPersonality=yes\nRestrictAddressFamilies=AF_UNIX AF_NETLINK{network}\nCapabilityBoundingSet={caps}\nUMask=0077\n{runtime}{install}"
+            "{MARK}[Unit]\nDescription=VPS Security {name}\n{ordering}After={after}\nOnFailure=vps-security-v6-failure.service\nConditionPathExists={BIN}\n[Service]\nType={kind}\nExecStart={cmdline}\nNoNewPrivileges=yes\nPrivateTmp=yes\nProtectHome={protect}\nProtectSystem=strict\nReadWritePaths={ROOT}{writable}\nProtectClock=yes\nProtectKernelModules=yes\nProtectKernelLogs=yes\nProtectControlGroups=yes\nRestrictSUIDSGID=yes\nRestrictRealtime=yes\nLockPersonality=yes\nRestrictAddressFamilies=AF_UNIX AF_NETLINK{network}\nCapabilityBoundingSet={caps}\nUMask=0077\n{runtime}{install}"
         );
         files.push((format!("{name}.service"), service));
     }
@@ -101,7 +101,7 @@ fn ctl(args: &[&str]) -> Result<()> {
     Ok(())
 }
 fn unit(name: &str) -> String {
-    format!("vps-security-{name}")
+    format!("vps-security-v6-{name}")
 }
 fn validate_units() -> Result<()> {
     for (name, _) in units() {
@@ -158,6 +158,84 @@ fn deploy(bytes: &[u8], defs: &Units) -> Result<()> {
     }
     Ok(())
 }
+// Keep both preimages until the new manifest has been committed. A deployment
+// interrupted after a rename must be recoverable without a working network.
+const STAGED: &str = "install-staged";
+const BACKUPS: [&str; 2] = ["install-current.bin", "install-previous.bin"];
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Deployment {
+    target: String,
+    next: Units,
+}
+
+fn discard_backups() {
+    for file in BACKUPS {
+        let _ = fs::remove_file(format!("{ROOT}/{file}"));
+    }
+}
+fn restore(db: &Db) -> Result<()> {
+    let Some(stage) = db.get::<Deployment>(STAGED)? else {
+        return Ok(());
+    };
+    let before: Units = db.get("units")?.unwrap_or_default();
+    let previous: Option<String> = db.get("binary")?;
+    let rollback: Option<String> = db.get("previous")?;
+    validate_units()?;
+    for (name, _) in units() {
+        let path = format!("{UNIT}/{}", unit(&name));
+        if Path::new(&path).try_exists()? {
+            let content = fs::read_to_string(&path)?;
+            ensure!(
+                stage
+                    .next
+                    .iter()
+                    .chain(&before)
+                    .any(|(key, text)| key == &name && text == &content),
+                "服务文件已被其他管理者更改，未覆盖 {path}"
+            );
+        }
+    }
+    for (path, allowed) in [
+        (BIN, [Some(&stage.target), previous.as_ref()]),
+        (OLD, [previous.as_ref(), rollback.as_ref()]),
+    ] {
+        ensure!(!Path::new(path).is_symlink(), "unexpected symlink");
+        if Path::new(path).try_exists()? {
+            ensure!(
+                allowed.contains(&Some(&hash(&fs::read(path)?))),
+                "文件归属改变，拒绝回写 {path}"
+            );
+        }
+    }
+    let backup = |i: usize, sha: &str| -> Result<Vec<u8>> {
+        let data = fs::read(format!("{ROOT}/{}", BACKUPS[i]))?;
+        ensure!(hash(&data) == sha, "安装恢复副本校验失败");
+        Ok(data)
+    };
+    if let Some(sha) = previous {
+        let old = backup(0, &sha)?;
+        if let Some(sha) = rollback {
+            atomic(OLD, &backup(1, &sha)?, 0o600)?;
+        } else if Path::new(OLD).try_exists()? {
+            fs::remove_file(OLD)?;
+        }
+        deploy(&old, &before)?;
+    } else {
+        for f in ENABLED {
+            if Path::new(&format!("{UNIT}/{}", unit(f))).exists() {
+                ctl(&["disable", "--now", &unit(f)])?;
+            }
+        }
+        remove_files()?;
+    }
+    db.del(STAGED)?;
+    discard_backups();
+    Ok(())
+}
+pub fn recover_install(db: &Db) -> Result<()> {
+    let _lock = db::lock()?;
+    restore(db)
+}
 pub fn install(db: &Db, rollback: bool, expected: Option<&str>) -> Result<Value> {
     ensure!(
         Path::new("/run/systemd/system").exists(),
@@ -168,6 +246,7 @@ pub fn install(db: &Db, rollback: bool, expected: Option<&str>) -> Result<Value>
         "install nftables first"
     );
     let _lock = db::lock()?;
+    restore(db)?;
     policy::ready(db)?;
     validate_units()?;
     let dest = Path::new(BIN);
@@ -196,7 +275,7 @@ pub fn install(db: &Db, rollback: bool, expected: Option<&str>) -> Result<Value>
     let bytes = if rollback {
         fs::read(OLD)?
     } else {
-        fs::read(std::env::current_exe()?)?
+        fs::read("/proc/self/exe")?
     };
     let old = if dest.exists() {
         let data = fs::read(dest)?;
@@ -227,6 +306,27 @@ pub fn install(db: &Db, rollback: bool, expected: Option<&str>) -> Result<Value>
     } else {
         units()
     };
+    if let Some(data) = &old {
+        atomic(&format!("{ROOT}/{}", BACKUPS[0]), data, 0o600)?;
+    }
+    if let Some(sha) = db.get::<String>("previous")? {
+        ensure!(!Path::new(OLD).is_symlink(), "unexpected symlink");
+        let data = fs::read(OLD)?;
+        ensure!(hash(&data) == sha, "回退副本已变更，未覆盖");
+        atomic(&format!("{ROOT}/{}", BACKUPS[1]), &data, 0o600)?;
+    } else {
+        ensure!(
+            !Path::new(OLD).try_exists()? && !Path::new(OLD).is_symlink(),
+            "未知回退文件"
+        )
+    }
+    db.set(
+        STAGED,
+        &Deployment {
+            target: hash(&bytes),
+            next: target.clone(),
+        },
+    )?;
     let result = (|| -> Result<()> {
         deploy(&bytes, &target)?;
         let changed = old.as_ref().is_some_and(|d| d != &bytes);
@@ -254,23 +354,16 @@ pub fn install(db: &Db, rollback: bool, expected: Option<&str>) -> Result<Value>
                 db.set("previous-units", &current)?;
             }
             db.set("units", &target)?;
+            db.del(STAGED)?;
             db.set("binary", &hash(&bytes))
         })
     })();
     if let Err(e) = result {
-        if let Some(data) = &old {
-            deploy(data, &current)?;
-        } else {
-            for f in ENABLED {
-                let _ = ctl(&["disable", "--now", &unit(f)]);
-            }
-            remove_files()?;
-        }
+        restore(db)?;
         return Err(e);
     }
-    Ok(
-        json!({"installed":BIN,"configured":db.get::<State>("active")?.is_some(),"sha256":hash(&bytes)}),
-    )
+    discard_backups();
+    Ok(json!({"installed":BIN,"configured":db.active()?.is_some(),"sha256":hash(&bytes)}))
 }
 fn remove_files() -> Result<()> {
     for (name, _) in units() {
@@ -295,10 +388,12 @@ pub fn uninstall(db: &Db, purge: bool) -> Result<Value> {
     }
     let _lock = db::lock()?;
     ensure!(!db.has("pending")?, "pending change");
+    ensure!(!db.has(STAGED)?, "安装事务未完成，请先恢复");
+    discard_backups();
     let resuming = db.has("maintenance")?;
     if !resuming {
         deployed(db)?;
-        if let Some(s) = db.get::<State>("active")? {
+        if let Some(s) = db.active()? {
             ensure!(
                 matches!(firewall::status(&s)?, "enforce" | "observe" | "missing"),
                 "unexpected firewall state"
@@ -372,9 +467,10 @@ pub fn uninstall(db: &Db, purge: bool) -> Result<Value> {
     remove_files()?;
     db.del("units")?;
     db.del("previous-units")?;
+    db.del("previous")?;
     db.del("maintenance")?;
     db.del("binary")?;
-    let _ = fs::remove_file("/run/vps-security-v5/status.json");
+    let _ = fs::remove_file("/run/vps-security-v6/status.json");
     if purge {
         for name in [
             "state.db",

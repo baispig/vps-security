@@ -126,7 +126,7 @@ pub fn peer() -> Option<(IpAddr, u16)> {
 impl Policy {
     pub fn validate(&self) -> Result<()> {
         ensure!(
-            matches!(self.mode.as_str(), "host" | "docker" | "podman")
+            matches!(self.mode.as_str(), "ssh" | "host" | "docker" | "podman")
                 && matches!(self.language.as_str(), "zh" | "en"),
             "invalid mode or language"
         );
@@ -154,9 +154,13 @@ impl Policy {
             "invalid ports"
         );
         ensure!(
-            (self.mode == "host")
+            matches!(self.mode.as_str(), "host" | "ssh")
                 == (self.ports.is_empty() && !self.services.iter().any(|r| r.entry.forward)),
-            "host mode requires zero forwarded ports, docker/podman require ports"
+            "SSH and host modes require zero forwarded ports, docker/podman require ports"
+        );
+        ensure!(
+            self.mode != "ssh" || self.services.iter().all(|r| r.entry.ssh(self)),
+            "SSH 模式只保护本机 SSH 入口，其他入口请切换保护范围"
         );
         ensure!(
             self.allow.len() + self.block.len() <= 1_000_000,
@@ -294,12 +298,12 @@ pub struct State {
 }
 impl State {
     pub fn digest(&self, base: u64) -> Result<String> {
-        Ok(hash(&serde_json::to_vec(&(
-            base,
-            &self.policy,
-            &self.feeds,
-            &self.stale,
-        ))?))
+        let mut hasher = Sha256::new();
+        let mut out = std::io::BufWriter::new(&mut hasher);
+        serde_json::to_writer(&mut out, &(base, &self.policy, &self.feeds, &self.stale))?;
+        out.flush()?;
+        drop(out);
+        Ok(format!("{:x}", hasher.finalize()))
     }
 
     pub fn valid(&self) -> Result<()> {

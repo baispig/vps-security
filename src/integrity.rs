@@ -113,7 +113,7 @@ pub fn baseline(
         );
         let v: Value = serde_json::from_slice(&raw)?;
         ensure!(
-            v["schema"] == 5 && v["files"].is_object(),
+            v["schema"] == 6 && v["files"].is_object(),
             "invalid inventory"
         );
         return Ok(json!({"verified":true,"changes":diff(&v,&host::inventory(None))}));

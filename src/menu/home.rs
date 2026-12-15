@@ -488,7 +488,7 @@ impl Console<'_> {
                 "Arrows select  Enter open  Esc clear",
             )
         } else if w < 52 {
-            self.tr("编号/搜索 ? 帮助 0 退出", "ID/Search ? Help 0 Exit")
+            self.tr("编号/搜索 W Web ? 帮助 0 退出", "ID/Search ? Help 0 Exit")
         } else if nav.focus.is_some() {
             self.tr(
                 "方向键移动   回车打开   Esc 取消   ? 帮助   0 退出",
@@ -496,8 +496,8 @@ impl Console<'_> {
             )
         } else {
             self.tr(
-                "编号 / 搜索 / IP   方向键选择   回车刷新   ? 帮助   0 退出",
-                "Number / search / IP   Arrows   Enter refresh   ? Help   0 Exit",
+                "编号 / 搜索 / IP   方向键选择   W Web   ? 帮助   0 退出",
+                "Number / search / IP   Arrows   W Web   ? Help   0 Exit",
             )
         };
         lines.push(style(
@@ -544,6 +544,7 @@ impl Console<'_> {
         match text.to_ascii_lowercase().as_str() {
             "q" | "0" => return Some(Choice::Exit),
             "?" => return Some(Choice::Help),
+            "w" | "web" => return Some(Choice::Web),
             "c" | "x" if view.pending().is_some() => {
                 return Some(Choice::Pending(text.eq_ignore_ascii_case("c")));
             }
@@ -586,7 +587,7 @@ impl Console<'_> {
         None
     }
     pub(super) fn navigate(&self, page: &mut usize, seed: &mut Option<IpAddr>) -> Result<Choice> {
-        let view = View::read(self.db);
+        let mut view = View::read(self.db);
         let mut nav = Nav {
             page: *page,
             ..Nav::default()
@@ -637,11 +638,9 @@ impl Console<'_> {
                 dirty = true;
                 continue;
             }
-            if view.pending().is_some() && !event::poll(Duration::from_millis(250))? {
-                if now() != last_tick {
-                    if !self.db.has("pending")? {
-                        return Ok(Choice::Refresh);
-                    }
+            if !event::poll(Duration::from_millis(250))? {
+                if now() - last_tick >= if view.pending().is_some() { 1 } else { 5 } {
+                    view = View::read(self.db);
                     last_tick = now();
                     dirty = true;
                 }

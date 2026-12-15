@@ -82,7 +82,7 @@ pub fn telegram(db: &Db, action: &str) -> Result<Value> {
                 "invalid credential format"
             );
             let _l = db::named_lock("notifications")?;
-            fs::create_dir_all("/etc/vps-security-v5")?;
+            fs::create_dir_all("/etc/vps-security-v6")?;
             db.0.execute("DELETE FROM queue", [])?;
             atomic(
                 TOKEN,

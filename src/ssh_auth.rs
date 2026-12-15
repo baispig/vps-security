@@ -22,7 +22,7 @@ impl Options {
         if self == &Self::default() {
             return Ok(String::new());
         }
-        let mut s = format!("# vps-security 5 {}\n", serde_json::to_string(self)?);
+        let mut s = format!("# vps-security 6 {}\n", serde_json::to_string(self)?);
         if self.verbose {
             s.push_str("LogLevel VERBOSE\n");
         }
@@ -60,7 +60,7 @@ fn current() -> Result<Options> {
     let opts: Options = serde_json::from_str(
         text.lines()
             .next()
-            .and_then(|l| l.strip_prefix("# vps-security 5 "))
+            .and_then(|l| l.strip_prefix("# vps-security 6 "))
             .context("foreign SSH configuration")?,
     )?;
     ensure!(text == opts.encode()?, "配置已被外部修改，未覆盖 {FILE}");

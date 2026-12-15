@@ -104,50 +104,122 @@ pub fn stats(db: &Db, d: &str) -> Result<Value> {
 }
 pub fn recent(db: &Db, limit: i64) -> Result<Value> {
     let mut q = db.0.prepare(
-        "SELECT e.at,e.kind,e.origin,s.method,s.invalid,s.account,s.fingerprint
-        FROM ssh_detail s JOIN events e ON e.id=s.id ORDER BY s.id DESC LIMIT ?",
+        "SELECT e.at,e.kind,e.origin,s.method,s.invalid,s.account,s.fingerprint,r.result,
+                c.generation,c.hold_fast,c.hold_slow,c.action,a.outcome
+        FROM ssh_detail s JOIN events e ON e.id=s.id
+        LEFT JOIN ssh_review r ON r.id=s.id
+        LEFT JOIN ssh_context c ON c.id=s.id
+        LEFT JOIN guard_actions a ON a.id=c.action ORDER BY s.id DESC LIMIT ?",
     )?;
     let rows=q.query_map([limit],|r|Ok(json!({
         "time":r.get::<_,i64>(0)?,"result":r.get::<_,String>(1)?,"source":r.get::<_,String>(2)?,
         "method":r.get::<_,String>(3)?,"invalid_user":r.get::<_,bool>(4)?,
-        "account":r.get::<_,Option<String>>(5)?,"fingerprint":r.get::<_,Option<String>>(6)?
+        "account":r.get::<_,Option<String>>(5)?,"fingerprint":r.get::<_,Option<String>>(6)?,
+        "key_review":r.get::<_,Option<String>>(7)?,
+        "policy_generation":r.get::<_,Option<i64>>(8)?,
+        "pending_fast":r.get::<_,Option<bool>>(9)?,
+        "pending_slow":r.get::<_,Option<bool>>(10)?,
+        "action_id":r.get::<_,Option<i64>>(11)?,
+        "action_state":r.get::<_,Option<String>>(12)?
     })))?.collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(
         json!({"logins":rows,"ssh_today":stats(db,&day(now()))?,"ssh_logging":ssh_auth::logging(),"journal_active":defense::journal_active()}),
     )
 }
 
-// A first use is a review signal, never permission to block a valid login.
-// Compare only the matching account's reviewed file. No scan of home directories
-// and no expansion of journal-controlled paths inside the listener.
-fn first_key(db: &Db, p: &Policy, source: &str, user: &str, fp: &str, at: i64) -> Result<()> {
-    if !(0..=600).contains(&(now() - at)) || p.defense.identity == defense::Response::Off {
-        return Ok(());
-    }
-    if db.0.query_row(
-        "SELECT EXISTS(SELECT 1 FROM ssh_detail WHERE account=? AND fingerprint=?)",
-        params![user, fp],
-        |r| r.get::<_, bool>(0),
-    )? {
-        return Ok(());
-    }
+// Compare every successful login to the *current* approved account baseline.
+// Notification suppression is separate and is invalidated on baseline changes.
+fn review_key(
+    db: &Db,
+    p: &Policy,
+    event: i64,
+    source: &str,
+    user: &str,
+    fp: Option<&str>,
+    at: i64,
+) -> Result<()> {
+    let Some(fp) = fp else {
+        // Certificates, external authorization and missing fingerprint detail
+        // cannot be evaluated as ordinary authorized_keys entries.
+        db.0.execute(
+            "INSERT INTO ssh_review VALUES(?,'unverifiable','')",
+            [event],
+        )?;
+        return signal(db, at, "key_unverifiable");
+    };
     let baseline = db.get::<Value>("baseline")?;
+    let generation: String = db.0.query_row(
+        "SELECT coalesce((SELECT sha FROM kv WHERE key='baseline'),'')",
+        [],
+        |r| r.get(0),
+    )?;
     let passwd = fs::read_to_string("/etc/passwd").unwrap_or_default();
     let approved = baseline
         .as_ref()
         .and_then(|b| reviewed(b, &passwd, user, fp));
-    let (level, kind, text) = match approved {
-        Some(true) => return Ok(()),
+    let previous =
+        db.0.query_row(
+            "SELECT baseline,result,notified FROM ssh_identities WHERE account=? AND fingerprint=?",
+            params![user, fp],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    let known = previous
+        .as_ref()
+        .is_some_and(|(_, s, _)| matches!(s.as_str(), "matched" | "removed"));
+    let (result, level, kind, text) = match approved {
+        Some(true) => ("matched", 1, "key_match", ""),
+        Some(false) if known => (
+            "removed",
+            3,
+            "key_mismatch",
+            "曾匹配的登录指纹已移出该账号基线，请核对外部授权",
+        ),
         Some(false) => (
+            "mismatch",
             3,
             "key_mismatch",
             "登录指纹未列入该账号基线，核对公钥和外部授权来源",
         ),
-        None => (2, "new_key", "保留期内首次见该账号使用此指纹，尚无可比基线"),
+        None => (
+            "unreviewed",
+            2,
+            "new_key",
+            "没有可比的账号基线，请核对登录指纹",
+        ),
     };
-    p.defense
-        .identity
-        .emit(db, level, kind, source, &format!("{text} · {user} · {fp}"))
+    db.0.execute(
+        "INSERT INTO ssh_review VALUES(?,?,?)",
+        params![event, result, generation],
+    )?;
+    signal(db, at, &format!("key_{result}"))?;
+    let mut notified = previous
+        .filter(|(rev, state, _)| rev == &generation && state == result)
+        .map_or(0, |(_, _, t)| t);
+    if approved != Some(true)
+        && (0..=600).contains(&(now() - at))
+        && p.defense.identity != defense::Response::Off
+        && at - notified >= 3600
+    {
+        p.defense
+            .identity
+            .emit(db, level, kind, source, &format!("{text} · {user} · {fp}"))?;
+        notified = at;
+    }
+    db.0.execute(
+        "INSERT INTO ssh_identities VALUES(?,?,?,?,?,?)
+         ON CONFLICT(account,fingerprint) DO UPDATE SET baseline=excluded.baseline,
+         result=excluded.result,last_seen=excluded.last_seen,notified=excluded.notified
+         WHERE excluded.last_seen>=ssh_identities.last_seen",
+        params![user, fp, generation, result, at, notified],
+    )?;
+    Ok(())
 }
 fn reviewed(base: &Value, passwd: &str, user: &str, fp: &str) -> Option<bool> {
     let home = passwd
@@ -186,23 +258,35 @@ impl Message<'_> {
         source: &str,
         v: &Value,
         stamp: i64,
-    ) -> Result<Option<bool>> {
+    ) -> Result<Option<(bool, i64, i64)>> {
         let session = self.session(v);
+        let mut started = v["__REALTIME_TIMESTAMP"]
+            .as_str()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(stamp * 1_000_000);
         if !self.accepted && !self.partial && self.method == "publickey" {
             signal(db, stamp, "key_rejections")?;
             if let Some(id) = session {
                 db.0.execute(
-                    "INSERT OR REPLACE INTO ssh_pending VALUES(?,?,?)",
-                    params![id, stamp, self.invalid],
+                    "INSERT INTO ssh_pending VALUES(?,?,?,?)
+                     ON CONFLICT(session) DO UPDATE SET at=excluded.at,invalid=excluded.invalid,
+                     micros=CASE WHEN excluded.at-ssh_pending.at<=600 THEN ssh_pending.micros ELSE excluded.micros END",
+                    params![id, stamp, self.invalid,started],
                 )?;
             }
             return Ok(None);
         }
         let pending = if let Some(id) = session {
             db.0.query_row(
-                "DELETE FROM ssh_pending WHERE session=? RETURNING at,invalid",
+                "DELETE FROM ssh_pending WHERE session=? RETURNING at,invalid,micros",
                 [id],
-                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?)),
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, bool>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
+                },
             )
             .optional()?
         } else {
@@ -214,12 +298,14 @@ impl Message<'_> {
         }
         if self.method == "preauth" {
             signal(db, stamp, "preauth_closed")?;
-            let Some((_, invalid)) = pending.filter(|(at, _)| (0..=600).contains(&(stamp - at)))
+            let Some((_, invalid, micros)) =
+                pending.filter(|(at, _, _)| (0..=600).contains(&(stamp - at)))
             else {
                 return Ok(None);
             };
             self.method = "publickey";
             self.invalid = invalid;
+            started = micros;
         }
         let kind = if self.accepted { "accepted" } else { "failed" };
         let category = match (self.accepted, self.method) {
@@ -233,14 +319,18 @@ impl Message<'_> {
         if self.invalid {
             signal(db, stamp, "invalid_user")?
         }
-        if let (Some(user), Some(fp)) = (self.account, self.fingerprint) {
-            first_key(db, p, source, user, fp, stamp)?;
-        }
         db.event(stamp, kind, source, 0)?;
+        let event = db.0.last_insert_rowid();
+        if self.accepted
+            && self.method == "publickey"
+            && let Some(user) = self.account
+        {
+            review_key(db, p, event, source, user, self.fingerprint, stamp)?;
+        }
         db.0.execute(
             "INSERT INTO ssh_detail VALUES(?,?,?,?,?)",
             params![
-                db.0.last_insert_rowid(),
+                event,
                 self.method,
                 self.invalid,
                 self.account,
@@ -257,7 +347,7 @@ impl Message<'_> {
             &format!("SSH {} 认证{outcome}{scope}", self.method),
         )?;
         db.0.execute("INSERT INTO days VALUES(?,0,0,?,?,NULL) ON CONFLICT(day) DO UPDATE SET failed=failed+excluded.failed,accepted=accepted+excluded.accepted",params![day(stamp),!self.accepted,self.accepted])?;
-        Ok(Some(self.accepted))
+        Ok(Some((self.accepted, started, event)))
     }
 }
 
@@ -278,7 +368,9 @@ mod tests {
         let event = parse(&v).expect("recognized SSH message");
         let p = defense::fresh();
         let source = p.scope(event.ip).to_string();
-        db.tx(|| event.record(db, &p, &source, &v, at))
+        Ok(db
+            .tx(|| event.record(db, &p, &source, &v, at))?
+            .map(|v| v.0))
     }
     #[test]
     fn separate_connections_success_and_expiry() -> Result<()> {
@@ -428,6 +520,63 @@ mod tests {
                 |r| r.get::<_, i64>(0)
             )?,
             1
+        );
+        Ok(())
+    }
+    #[test]
+    fn same_key_after_baseline_change_is_reviewed_again() -> Result<()> {
+        let db = Db::prepare(rusqlite::Connection::open_in_memory()?)?;
+        let passwd = fs::read_to_string("/etc/passwd")?;
+        let home = passwd
+            .lines()
+            .find(|s| s.starts_with("root:"))
+            .unwrap()
+            .split(':')
+            .nth(5)
+            .unwrap();
+        let path = Path::new(home).join(".ssh/authorized_keys");
+        let mut baseline = json!({"files":{}});
+        let line =
+            format!("Accepted publickey for root from 192.0.2.5 port 1234 ssh2: ED25519 {FP1}");
+        let t = now();
+        for (idx, key, state) in [
+            (0, FP1, "matched"),
+            (1, FP2, "removed"),
+            (2, FP2, "removed"),
+            (3, FP1, "matched"),
+        ] {
+            baseline["files"][path.to_str().unwrap()] =
+                json!({"keys":[format!("ssh-ed25519 {key}")]});
+            db.set("baseline", &baseline)?;
+            assert_eq!(push(&db, &line, "2", t)?, Some(true));
+            assert_eq!(
+                db.0.query_row(
+                    "SELECT result FROM ssh_review ORDER BY id DESC LIMIT 1",
+                    [],
+                    |r| r.get::<_, String>(0)
+                )?,
+                state,
+                "{idx}"
+            );
+        }
+        assert_eq!(
+            db.0.query_row(
+                "SELECT sum(hits) FROM incidents WHERE kind='key_mismatch'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )?,
+            1
+        );
+        assert_eq!(db.ban_counts()?, (0, 0, 0));
+        let external = "Accepted publickey for root from 192.0.2.5 port 1234 ssh2";
+        push(&db, external, "3", t)?;
+        assert_eq!(
+            db.0.query_row(
+                "SELECT result FROM ssh_review ORDER BY id DESC LIMIT 1",
+                [],
+                |r| r.get::<_, String>(0)
+            )?,
+            "unverifiable"
         );
         Ok(())
     }

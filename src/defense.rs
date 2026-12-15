@@ -3,6 +3,8 @@
 use crate::*;
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
+mod windows;
+pub(crate) use windows::{Gate, activate, cancel, clean, detach, exempt, reset, schema, stage};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Response {
@@ -137,7 +139,7 @@ pub fn mode(p: &Policy) -> &'static str {
 pub fn journal_active() -> bool {
     capture(
         "systemctl",
-        &["is-active", "--quiet", "vps-security-journal.service"],
+        &["is-active", "--quiet", "vps-security-v6-journal.service"],
     )
     .is_some()
 }
@@ -232,7 +234,18 @@ pub struct Decision {
     pub ban: Ban,
     pub simulate: bool,
 }
+#[cfg(test)]
 pub fn detect(db: &Db, p: &Policy, ip: IpAddr, at: i64) -> Result<Option<Decision>> {
+    failure(db, p, ip, at, windows::micros())
+}
+/// Called once per completed failure in the same transaction as its cursor.
+pub fn failure(
+    db: &Db,
+    p: &Policy,
+    ip: IpAddr,
+    at: i64,
+    started_us: i64,
+) -> Result<Option<Decision>> {
     if now() - at > 600 || at > now() + 30 {
         return Ok(None);
     }
@@ -262,25 +275,24 @@ pub fn detect(db: &Db, p: &Policy, ip: IpAddr, at: i64) -> Result<Option<Decisio
     }
     let scope = p.scope(ip);
     let key = scope.to_string();
-    let last: i64 = db.0.query_row(
-        "SELECT coalesce(max(at),0) FROM penalties WHERE origin=?",
-        [&key],
-        |r| r.get(0),
-    )?;
+    let suspended = windows::suspended(db, &key, ip, started_us)?;
     let mut block = false;
-    for (name, response, n, window) in [
+    for (i, (name, response, n, window)) in [
         ("fast", d.fast, d.attempts, d.window),
         ("slow", d.slow, d.slow_attempts, d.slow_window),
-    ] {
-        if response == Off {
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if response == Off || suspended[i] || (!p.guard && response == Block) {
             continue;
         }
-        let hits = db.count("failed", &key, (at - i64::from(window)).max(last + 1))?;
+        let hits = windows::hit(db, i as i64, &key, at, n, window)?;
         if hits < i64::from(n) {
             continue;
         }
         let would = response == Block && p.guard;
-        let mode = if (observe || !p.guard) && response == Block {
+        let mode = if observe && response == Block {
             Observe
         } else {
             response
@@ -326,18 +338,23 @@ fn observed_detection_and_repeated_bans() -> Result<()> {
     let ip = "192.0.2.77".parse()?;
     let key = p.scope(ip).to_string();
     let t = now();
-    for _ in 0..5 {
-        db.event(t, "failed", &key, 0)?;
-    }
     for global in [true, false] {
         p.observe = global;
         ingress::rule_mut(&mut p, "host/tcp/22".parse()?).observe = !global;
+        activate(&db, &p)?;
+        for _ in 0..4 {
+            detect(&db, &p, ip, t)?;
+        }
         let e = detect(&db, &p, ip, t)?.unwrap();
         assert!(e.simulate);
         assert_eq!(db.ban_counts()?.0, 0);
     }
     p.services.clear();
     p.defense.permanent_after = Some(2);
+    activate(&db, &p)?;
+    for _ in 0..4 {
+        assert!(detect(&db, &p, ip, t)?.is_none());
+    }
     db.0.execute("INSERT INTO penalties VALUES(?,?)", params![key, t - 3600])?;
     let e = detect(&db, &p, ip, t)?.unwrap();
     assert!(!e.simulate && e.ban.permanent());
@@ -360,8 +377,8 @@ fn passive_signals_never_ban() -> Result<()> {
         let key = p.scope(ip).to_string();
         for _ in 0..2 {
             db.event(t, "failed", &key, 0)?;
+            assert!(detect(&db, &p, ip, t)?.is_none());
         }
-        assert!(detect(&db, &p, ip, t)?.is_none());
         success(&db, &p, &key, true, t)?;
     }
     assert_eq!(incidents::totals(&db)?, [0, 4, 3, 0]);
@@ -377,8 +394,8 @@ fn recommended_escalation_and_exemptions() -> Result<()> {
     assert!(p.guard && p.rate && !p.heal);
     assert_eq!(config::parse(&config::export(&p, 0)?)?.0, p);
     let t = now();
-    for i in 1..=11 {
-        db.event(t - i * 3600, "failed", &key, 0)?;
+    for i in 1..=10 {
+        windows::hit(&db, 1, &key, t - i * 3600, 12, 86400)?;
     }
     assert!(detect(&db, &p, ip, t)?.is_none());
     db.event(t, "failed", &key, 0)?;
@@ -399,6 +416,10 @@ fn recommended_escalation_and_exemptions() -> Result<()> {
     p.heal = true;
     p.defense.listener = Off;
     configured(&mut p, "recommended", "")?;
+    activate(&db, &p)?;
+    for _ in 0..4 {
+        detect(&db, &p, ip, t)?;
+    }
     assert!(p.heal && p.defense.listener == Off && detect(&db, &p, ip, t)?.unwrap().simulate);
     Ok(())
 }
