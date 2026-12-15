@@ -12,8 +12,16 @@ case "$ID" in
  apt-get -o Acquire::Retries=3 -qq update
  apt-get -o Acquire::Retries=3 -y -qq install --no-install-recommends nftables ca-certificates ;;
  opensuse*)
- zypper --non-interactive install --no-recommends nftables ca-certificates ||
- zypper --non-interactive install --no-recommends nftables ca-certificates ;;
+ if ! zypper --non-interactive install --no-recommends nftables ca-certificates; then
+   # Rolling mirrors can publish repomd before all referenced files arrive.
+   # Retry against the openSUSE origin inside this disposable container only.
+   if [ "$ID" = opensuse-tumbleweed ] && [ "$(uname -m)" = x86_64 ]; then
+     sed -i 's|^baseurl=https\?://download\.opensuse\.org/|baseurl=https://downloadcontent.opensuse.org/|' /etc/zypp/repos.d/repo-oss.repo
+     zypper --non-interactive install --repo repo-oss --no-recommends nftables ca-certificates
+   else
+     zypper --non-interactive install --no-recommends nftables ca-certificates
+   fi
+ fi ;;
  *) exit 2 ;;
 esac
 v(){ /bin/vps-security --json "$@"; }
