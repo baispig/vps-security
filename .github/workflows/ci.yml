@@ -28,7 +28,7 @@ jobs:
           rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt,clippy
           rustup default "$RUST_VERSION"
           for f in tests/*.sh scripts/*.sh; do bash -n "$f"; done
-          shellcheck scripts/*.sh tests/installer.sh tests/boot.sh tests/runtime.sh tests/ssh_keys.sh tests/container.sh
+          shellcheck scripts/*.sh tests/installer.sh tests/boot.sh tests/runtime.sh tests/ssh_keys.sh tests/container.sh tests/credentials.sh
           PYTHONPYCACHEPREFIX="$RUNNER_TEMP/python-cache" python3 -m compileall -q tests
           bash tests/installer.sh
           python3 tests/docs.py
@@ -193,6 +193,7 @@ jobs:
           - {distro: debian, version: '13'}
           - {distro: opensuse, version: '16.0'}
           - {distro: opensuse, version: '16.1'}
+          - {distro: ubuntu, version: '24.04'}
           - {distro: ubuntu, version: '24.04', small: '1'}
           - {distro: ubuntu, version: '24.04', large: '1'}
           - {distro: ubuntu, version: '24.04', runtime: docker}

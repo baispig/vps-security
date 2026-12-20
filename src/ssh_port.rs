@@ -127,6 +127,37 @@ fn validate(expected: &[u16]) -> Result<()> {
 // Verify the actual kernel socket of an sshd ancestor, not just the caller's
 // SSH_CONNECTION value. In particular an old-port login may not acknowledge.
 fn sockets(state: &str, port: u16) -> Result<BTreeSet<String>> {
+    matching_sockets(state, port, None)
+}
+fn socket_endpoint(raw: &str) -> Option<(IpAddr, u16)> {
+    let (address, port) = raw.rsplit_once(':')?;
+    let port = u16::from_str_radix(port, 16).ok()?;
+    let addr = match address.len() {
+        8 => IpAddr::from(u32::from_str_radix(address, 16).ok()?.to_ne_bytes()),
+        32 => {
+            let mut bytes = [0u8; 16];
+            for (chunk, slot) in address
+                .as_bytes()
+                .chunks_exact(8)
+                .zip(bytes.chunks_exact_mut(4))
+            {
+                slot.copy_from_slice(
+                    &u32::from_str_radix(std::str::from_utf8(chunk).ok()?, 16)
+                        .ok()?
+                        .to_ne_bytes(),
+                );
+            }
+            IpAddr::from(bytes).to_canonical()
+        }
+        _ => return None,
+    };
+    Some((addr, port))
+}
+fn matching_sockets(
+    state: &str,
+    port: u16,
+    peer: Option<(IpAddr, u16)>,
+) -> Result<BTreeSet<String>> {
     let mut ids = BTreeSet::new();
     for table in ["/proc/net/tcp", "/proc/net/tcp6"] {
         if table.ends_with('6') && !Path::new(table).try_exists()? {
@@ -142,7 +173,9 @@ fn sockets(state: &str, port: u16) -> Result<BTreeSet<String>> {
             }
             let mut fields = line.split_ascii_whitespace();
             let local = fields.nth(1);
-            if fields.nth(1) == Some(state)
+            let remote = fields.next();
+            if fields.next() == Some(state)
+                && peer.is_none_or(|p| remote.and_then(socket_endpoint) == Some(p))
                 && local
                     .and_then(|s| s.rsplit_once(':'))
                     .and_then(|(_, s)| u16::from_str_radix(s, 16).ok())
@@ -164,6 +197,15 @@ fn owns(pid: u32, ids: &BTreeSet<String>) -> bool {
 }
 pub(crate) fn login_on(port: u16) -> Result<()> {
     let ids = sockets("01", port)?;
+    verify_ancestor(ids, port)
+}
+pub fn login_from(port: u16, ip: IpAddr, remote: u16) -> Result<()> {
+    verify_ancestor(
+        matching_sockets("01", port, Some((ip.to_canonical(), remote)))?,
+        port,
+    )
+}
+fn verify_ancestor(ids: BTreeSet<String>, port: u16) -> Result<()> {
     let mut pid = std::process::id();
     for _ in 0..48 {
         let stat = fs::read_to_string(format!("/proc/{pid}/stat"))?;

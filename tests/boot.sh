@@ -34,6 +34,7 @@ cleanup(){
   fi
   if [[ -n ${vm:-} ]]; then kill "$vm" 2>/dev/null || true;wait "$vm" || true;fi
   rm -f -- key key.pub hosts hosts.old user-data meta-data port port2 sums root.img seed.img console.log base.img
+  rm -f -- original original.pub spare spare.pub phone phone.pub laptop laptop.pub pw askpass
   rmdir "$lab"
 }
 trap cleanup EXIT
@@ -357,6 +358,10 @@ v health |grep '"ok":true'
 echo 'PASS SSH ChannelTimeout and explicit rollback'
 GUEST
   fi
+fi
+if [[ $distro == ubuntu && $release == 24.04 && $arch == x86_64 && $ram == 1024 && -z ${VPS_RUNTIME:-} ]];then
+  # shellcheck disable=SC1091
+  ( export VPS_CREDENTIAL_TIMEOUT=1; source "$(dirname "$menu_script")/credentials.sh" )
 fi
 if [[ $distro == opensuse ]];then
   guest 'bash -se' <<'GUEST'

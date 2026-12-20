@@ -317,9 +317,8 @@ pub fn score(db: &Db) -> Result<Value> {
         json!({"score":(good*100).checked_div(count),"assessed":count,"total":checks.len(),"checks":checks,"findings":findings,"ports":ports,"cached_updates":pending}),
     )
 }
-fn file_hash(path: &Path, prior: Option<&Value>) -> Result<Option<Value>> {
+pub fn open_checked(path: &Path) -> Result<Option<fs::File>> {
     use std::{
-        io::Read,
         os::fd::{AsRawFd, FromRawFd},
         path::Component,
     };
@@ -363,6 +362,14 @@ fn file_hash(path: &Path, prior: Option<&Value>) -> Result<Option<Value>> {
         info.is_file() && info.len() <= 2097152,
         "unsupported or oversized file"
     );
+    Ok(Some(dir))
+}
+fn file_hash(path: &Path, prior: Option<&Value>) -> Result<Option<Value>> {
+    use std::io::Read;
+    let Some(dir) = open_checked(path)? else {
+        return Ok(None);
+    };
+    let info = dir.metadata()?;
     let signature = json!([
         info.dev(),
         info.ino(),
@@ -459,6 +466,9 @@ pub fn inventory(cache: Option<&Value>) -> Value {
             continue;
         }
         let home = Path::new(v[5]);
+        if credentials::valid_name(v[0]) {
+            paths.push(credentials::file(v[0]).into());
+        }
         if !home.is_absolute() || home.is_symlink() {
             continue;
         }

@@ -488,7 +488,10 @@ impl Console<'_> {
                 "Arrows select  Enter open  Esc clear",
             )
         } else if w < 52 {
-            self.tr("编号/搜索 W Web ? 帮助 0 退出", "ID/Search ? Help 0 Exit")
+            self.tr(
+                "编号/搜索 K 凭据 W Web ? 帮助 0 退出",
+                "ID/Search K Keys W Web ? Help 0 Exit",
+            )
         } else if nav.focus.is_some() {
             self.tr(
                 "方向键移动   回车打开   Esc 取消   ? 帮助   0 退出",
@@ -496,8 +499,8 @@ impl Console<'_> {
             )
         } else {
             self.tr(
-                "编号 / 搜索 / IP   方向键选择   W Web   ? 帮助   0 退出",
-                "Number / search / IP   Arrows   W Web   ? Help   0 Exit",
+                "编号 / 搜索 / IP   方向键选择   K 凭据   W Web   ? 帮助   0 退出",
+                "Number / search / IP   Arrows   K Credentials   W Web   ? Help   0 Exit",
             )
         };
         lines.push(style(
@@ -545,6 +548,9 @@ impl Console<'_> {
             "q" | "0" => return Some(Choice::Exit),
             "?" => return Some(Choice::Help),
             "w" | "web" => return Some(Choice::Web),
+            "k" | "credentials" | "凭据" | "修改密码" | "轮换" => {
+                return Some(Choice::Credentials);
+            }
             "c" | "x" if view.pending().is_some() => {
                 return Some(Choice::Pending(text.eq_ignore_ascii_case("c")));
             }

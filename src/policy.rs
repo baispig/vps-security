@@ -611,7 +611,9 @@ fn commit(db: &Db, p: &Pending, acknowledged: bool) -> Result<()> {
         host::transition(&before, &next)?;
     }
     // Nothing after save may turn an acknowledged commit into an ambiguous failure.
-    if let Some(plan) = &p.ssh_auth {
+    if let Some(plan) = &p.ssh_auth
+        && plan.changes_auth()
+    {
         db.set("auth-intent", &plan.before)?;
     }
     db.set("delta-intent", &p.feed_delta)?;
@@ -716,6 +718,21 @@ pub fn finish(db: &Db, action: &str, code: Option<&str>) -> Result<Value> {
                 plan.confirm()?;
             }
             let result = (|| -> Result<()> {
+                if let Some(plan) = &mut p.ssh_auth {
+                    if plan.needs_key_only() {
+                        plan.require_keys()?;
+                        p.confirmation = fs::read_to_string("/proc/sys/kernel/random/uuid")?
+                            .chars()
+                            .filter(char::is_ascii_hexdigit)
+                            .take(12)
+                            .collect();
+                        p.tick = ticks()?;
+                        p.deadline = now() + 120;
+                        record(db, &p)?;
+                        return Ok(());
+                    }
+                    plan.finalize()?;
+                }
                 if let Some(plan) = &p.ssh_move {
                     ensure!(
                         matches!(firewall::status(&p.next)?, "observe" | "enforce"),
@@ -732,6 +749,11 @@ pub fn finish(db: &Db, action: &str, code: Option<&str>) -> Result<Value> {
                     undo(db, &p)?
                 }
                 return Err(e);
+            }
+            if db.has("pending")? {
+                return Ok(
+                    json!({"generation":p.next.generation,"pending":true,"confirmation_code":p.confirmation,"until":p.deadline,"key_only_trial":true}),
+                );
             }
             return Ok(json!({"committed":p.next.generation}));
         }

@@ -145,6 +145,7 @@ pub fn run(db: &Db) -> Result<Value> {
         db.set("last-health", &ok)?;
     }
     if db.has("active")? {
+        credentials::reminders(db)?;
         integrity::scan(db)?;
     }
     let yesterday = day(now() - 86400);

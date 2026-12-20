@@ -49,7 +49,7 @@ rsync -rc --delete --prune-empty-dirs \
   --include='/.github/' --include='/.github/workflows/' --include='/.github/workflows/*.yml' \
   --include='/Cargo.toml' --include='/Cargo.lock' --include='/README.md' \
   --include='/src/' --include='/src/**/' --include='/src/**.rs' --include='/src/web/*.html' --include='/src/web/*.css' --include='/src/web/*.js' \
-  --include='/scripts/' --include='/scripts/*.sh' \
+  --include='/scripts/' --include='/scripts/*.sh' --include='/scripts/*.ps1' \
   --include='/docs/' --include='/docs/**/' --include='/docs/**.md' --include='/docs/benchmarks/*.json' \
   --include='/tests/' --include='/tests/**/' --include='/tests/**.py' \
   --include='/tests/**.sh' \

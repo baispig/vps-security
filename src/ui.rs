@@ -201,6 +201,28 @@ pub(crate) fn series(v: &Value) -> String {
 }
 fn action(v: &Value, en: bool) {
     if let Some(code) = v["confirmation_code"].as_str() {
+        if v["key_only_trial"] == true {
+            println!(
+                "  {}",
+                if en {
+                    "New key verified. Key-only trial started. Sign in again using that key."
+                } else {
+                    "新密钥验证成功。已试用仅公钥登录，请再次用这把密钥独立登录并确认。超时会撤销整个迁移。"
+                }
+            );
+        } else if v["ssh_auth"]["device_change"].is_object() {
+            println!(
+                "  {}",
+                if en {
+                    "Use the new key (or a retained key for revocation). Disable SSH connection sharing."
+                } else {
+                    "请使用新密钥独立登录，撤销时用另一把保留的密钥。禁用连接复用。"
+                }
+            );
+            println!(
+                "  ssh -o ControlPath=none -o IdentitiesOnly=yes -i PRIVATE_KEY_PATH USER@HOST"
+            );
+        }
         if let Some(port) = v["ssh_move"]["to"].as_u64() {
             println!(
                 "  {}  ssh -p {port} user@host",
@@ -705,6 +727,45 @@ fn ssh_activity(v: &Value, en: bool) {
 
 pub fn display(v: &Value, lang: &str) {
     let en = lang == "en";
+    if let Some(devices) = v["devices"].as_array() {
+        let pw = &v["password_status"];
+        let word = |zh: &'static str, en_word: &'static str| if en { en_word } else { zh };
+        println!(
+            "  {} {} · {} {}",
+            word("账号", "Account"),
+            v["account"].as_str().unwrap_or_default(),
+            word("已登记公钥", "Keys"),
+            devices.len()
+        );
+        for (i, d) in devices.iter().enumerate() {
+            println!(
+                "  {:02}  {}   {}",
+                i + 1,
+                d["device"].as_str().unwrap_or_default(),
+                d["fingerprint"].as_str().unwrap_or_default()
+            );
+        }
+        let state = match pw["password_active"].as_bool() {
+            Some(true) => word("可用", "set"),
+            Some(false) => word("未设置或已锁定", "locked/unset"),
+            None => word("未知", "unknown"),
+        };
+        println!(
+            "  {} {state} · {} {} · {} {}",
+            word("系统密码", "System password"),
+            word("提醒周期（天）", "Reminder days"),
+            pw["reminder_days"]
+                .as_u64()
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| word("未启用", "off").into()),
+            word("剩余天数", "Days left"),
+            pw["remaining_days"]
+                .as_i64()
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "—".into())
+        );
+        return;
+    }
     if v["ssh_logging"].is_object() || v["ssh_signals"].is_object() {
         ssh_activity(v, en);
     }
@@ -1007,6 +1068,36 @@ pub fn display(v: &Value, lang: &str) {
                 && let Some(changes) = x.as_object()
             {
                 for (name, change) in changes {
+                    if let Some(c) = change.get("device_change").filter(|d| d.is_object()) {
+                        if let Some(id) = c["new_fingerprint"].as_str() {
+                            println!(
+                                "  {}  {}  {id}",
+                                if en { "New key" } else { "新公钥" },
+                                c["device"]
+                            );
+                        }
+                        if let Some(id) = c["remove_after_login"].as_str() {
+                            println!(
+                                "  {}  {id}",
+                                if en {
+                                    "Revoke after verification"
+                                } else {
+                                    "验证后自动吊销"
+                                }
+                            );
+                        }
+                        if c["key_only_after_login"] == true {
+                            println!(
+                                "  {}",
+                                if en {
+                                    "All users will require public key authentication. Two separate SSH confirmations required."
+                                } else {
+                                    "整台主机将仅允许公钥登录，需两次独立 SSH 验证。"
+                                }
+                            );
+                        }
+                        continue;
+                    }
                     if name == "ssh_auth"
                         && (change["after"]["verbose"] == true)
                             != (change["before"]["verbose"] == true)

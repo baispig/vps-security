@@ -181,6 +181,42 @@ impl Console<'_> {
             args.push("--preview".into());
         }
         let doc = self.read_cli(&args)?;
+        if args[0] == "credentials" {
+            let change = &doc["changes"]["ssh_auth"]["device_change"];
+            println!("  {} {}", self.tr("账号", "Account"), doc["account"]);
+            if let Some(id) = change["new_fingerprint"].as_str() {
+                println!(
+                    "  {} {}  {id}",
+                    self.tr("新设备", "New device"),
+                    change["device"]
+                );
+            }
+            if let Some(id) = change["remove_after_login"].as_str() {
+                println!(
+                    "  {} {id}",
+                    self.tr(
+                        "确认后对此账号自动吊销，含同密钥副本",
+                        "Revoke for this account after confirmation, including copies"
+                    )
+                );
+            }
+            if change["key_only_after_login"] == true {
+                println!("  {}",self.tr("验证新密钥后，将为整台主机关闭 SSH 密码和交互式认证。请先确保其他管理员都有密钥。需两次新登录。","Verify the key, then disable password and keyboard-interactive SSH globally. All admins need keys. Two new logins required."));
+            }
+            if !self.confirm(self.tr(
+                "保留原连接，开始 120 秒独立登录验证？",
+                "Keep this connection open and start the 120s trial?",
+            ))? {
+                return Ok(Back);
+            }
+            args.extend([
+                "--commit".into(),
+                "--digest".into(),
+                doc["policy_digest"].as_str().context("digest")?.into(),
+            ]);
+            self.run_cli(&args)?;
+            return Ok(Pause);
+        }
         if doc["changes"] == json!({}) {
             println!(
                 "  {}",

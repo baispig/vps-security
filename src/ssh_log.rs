@@ -231,12 +231,20 @@ fn reviewed(base: &Value, passwd: &str, user: &str, fp: &str) -> Option<bool> {
         return None;
     }
     let path = Path::new(home).join(".ssh/authorized_keys");
-    let ids = base["files"].get(path.to_str()?)?["keys"].as_array()?;
-    Some(
-        ids.iter()
-            .filter_map(Value::as_str)
-            .any(|id| id.split_once(' ').is_some_and(|(_, id)| id == fp)),
-    )
+    let mut result = None;
+    for name in [path.to_str()?, &credentials::file(user)] {
+        if let Some(ids) = base["files"][name]["keys"].as_array() {
+            if ids
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|id| id.split_once(' ').is_some_and(|(_, id)| id == fp))
+            {
+                return Some(true);
+            }
+            result = Some(false);
+        }
+    }
+    result
 }
 
 impl Message<'_> {

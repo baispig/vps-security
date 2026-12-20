@@ -135,7 +135,7 @@ const GROUPS: [Group; 8] = [
                 Access,
                 "登录加固",
                 "Lock down",
-                "密钥 详细日志 verbose 公钥失败 仅公钥 修改密码 空闲 超时 禁止 Root 还原 登录 ssh access password",
+                "密钥 详细日志 verbose 公钥失败 仅公钥 修改密码 轮换 凭据 生成密码 迁移 设备 空闲 超时 禁止 Root 还原 登录 ssh access password credentials",
             ),
             Item(Keys, "公钥与权限", "Key audit", "指纹 密钥 authorized keys"),
             Item(
@@ -356,6 +356,7 @@ struct Console<'a> {
     color: bool,
 }
 enum Choice {
+    Credentials,
     Run(Task),
     Pending(bool),
     Help,
@@ -457,6 +458,10 @@ pub fn menu(db: &Db, lang: &str) -> Result<()> {
                         console.run(task, seed.take())
                     }
                     Choice::Pending(keep) => console.pending(keep),
+                    Choice::Credentials => {
+                        console.heading(console.tr("SSH 凭据管理", "SSH credentials"));
+                        console.credentials()
+                    }
                     _ => unreachable!(),
                 };
                 match result {

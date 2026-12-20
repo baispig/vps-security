@@ -1,5 +1,118 @@
 use super::*;
 impl Console<'_> {
+    pub(in crate::menu) fn credentials(&self) -> Outcome {
+        let tr = |zh: &'static str, en: &'static str| self.tr(zh, en);
+        let status = self.read_cli(&["credentials".into()])?;
+        display(&status, self.lang);
+        let n = field!(self.pick(
+            tr(
+                "SSH 凭据管理 · 当前管理账号",
+                "SSH credentials · current administrator"
+            ),
+            &[
+                tr(
+                    "电脑生成 Ed25519 密钥并复制",
+                    "Create and copy a key on your computer"
+                ),
+                tr("添加设备公钥", "Enroll public key"),
+                tr(
+                    "迁移到仅公钥登录 · 先验证再关闭密码",
+                    "Migrate to key-only sign-in"
+                ),
+                tr(
+                    "轮换密钥 · 验证后自动吊销旧密钥",
+                    "Rotate key and revoke old key"
+                ),
+                tr(
+                    "吊销设备 · 需另一把密钥确认",
+                    "Revoke device using another key"
+                ),
+                tr("手动修改系统密码", "Change system password"),
+                tr(
+                    "生成强密码并修改 · 一次显示",
+                    "Generate, apply and show once"
+                ),
+                tr("密码轮换提醒", "Password rotation reminders")
+            ]
+        ));
+        if n == 1 {
+            println!(
+                "{}",
+                tr(
+                    "在自己电脑上运行仓库的 scripts/device.ps1 或 scripts/device.sh，按提示设口令。也可直接运行",
+                    "Run scripts/device.ps1 or scripts/device.sh on your own computer, or use"
+                )
+            );
+            println!("  ssh-keygen -t ed25519 -a 64 -f ~/.ssh/vps_device");
+            println!(
+                "{}",
+                tr(
+                    "已有同名文件时请选择新文件名。仅复制 .pub 公钥到 2、3 或 4，私钥仅保留在本机。",
+                    "Use a fresh filename. Copy only the .pub line to 2, 3 or 4. Keep the private key local."
+                )
+            );
+            return Ok(Pause);
+        }
+        if n == 6 || n == 7 {
+            self.run_cli(["credentials", if n == 6 { "password" } else { "generate" }])?;
+            return Ok(Pause);
+        }
+        if n == 8 {
+            let days = field!(self.value(tr(
+                "轮换周期（天）· 提前 7 天提醒，输入 off 关闭",
+                "Days · warn 7 days ahead, off to disable"
+            )));
+            self.run_cli([
+                "credentials",
+                "remind",
+                "--days",
+                if days == "off" { "0" } else { &days },
+            ])?;
+            return Ok(Pause);
+        }
+        let mut args = vec![
+            "credentials".into(),
+            ["add", "migrate", "rotate", "revoke"][n - 2].into(),
+        ];
+        if n >= 4 {
+            let list = status["devices"].as_array().context("设备列表不可用")?;
+            ensure!(
+                !list.is_empty(),
+                "未找到可操作的公钥，请用 13 核对授权文件。"
+            );
+            let choices = list
+                .iter()
+                .map(|r| {
+                    format!(
+                        "{}  {}",
+                        r["device"].as_str().unwrap_or_default(),
+                        r["fingerprint"].as_str().unwrap_or_default()
+                    )
+                })
+                .collect::<Vec<_>>();
+            let k = field!(self.pick(
+                tr("选择旧设备", "Choose old device"),
+                &choices.iter().map(String::as_str).collect::<Vec<_>>()
+            ));
+            args.extend([
+                "--fingerprint".into(),
+                list[k - 1]["fingerprint"]
+                    .as_str()
+                    .context("缺少指纹")?
+                    .into(),
+            ]);
+        }
+        if n != 5 {
+            let name = field!(self.value(tr("设备名（如 办公电脑）", "Device label")));
+            let key = field!(self.value(tr(
+                "仅粘贴 ssh-ed25519 公钥，切勿输入私钥",
+                "Paste ssh-ed25519 public key only"
+            )));
+            ensure!(key.starts_with("ssh-ed25519 "), "需要 .pub 公钥");
+            args.extend(["--device".into(), name, "--public-key".into(), key]);
+        }
+        self.preview(args)
+    }
     fn value(&self, prompt: &str) -> Result<Option<String>> {
         self.ask(
             prompt,
@@ -219,9 +332,16 @@ impl Console<'_> {
                             "增强公钥日志 · INFO → VERBOSE",
                             "Detailed key logs · INFO → VERBOSE"
                         ),
-                        tr("仅撤销本工具的日志设置", "Remove managed LogLevel only")
+                        tr("仅撤销本工具的日志设置", "Remove managed LogLevel only"),
+                        tr(
+                            "凭据中心 · 密码、设备与密钥迁移",
+                            "Credentials · password, devices, migration"
+                        )
                     ]
                 ));
+                if n == 8 {
+                    return self.credentials();
+                }
                 let mut args = vec![
                     "ssh-access".into(),
                     [

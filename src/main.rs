@@ -12,6 +12,7 @@ use std::{
 };
 mod config;
 mod containers;
+mod credentials;
 mod db;
 mod firewall;
 mod intel;
@@ -424,6 +425,23 @@ enum Action {
     },
     /// 查看 SSH 授权公钥指纹 / Inspect authorized SSH keys
     Keys,
+    /// SSH 设备与密码 / Manage SSH credentials
+    Credentials {
+        #[arg(default_value = "status", value_parser=["status","add","migrate","rotate","revoke","password","generate","remind"])]
+        action: String,
+        #[arg(long)]
+        public_key: Option<String>,
+        #[arg(long)]
+        device: Option<String>,
+        #[arg(long)]
+        fingerprint: Option<String>,
+        #[arg(long)]
+        days: Option<u16>,
+        #[arg(long)]
+        commit: bool,
+        #[arg(long, requires = "commit")]
+        digest: Option<String>,
+    },
     /// 查看分类统计和近期认证 / SSH authentication signals and recent logins
     Logins {
         #[arg(long,default_value_t=20,value_parser=clap::value_parser!(i64).range(1..=500))]
@@ -802,6 +820,26 @@ fn diagnose(db: &Db, ip: IpAddr, entry: ingress::Entry, compare: bool) -> Result
 fn execute(db: &Db, act: Action, language: &str) -> Result<Value> {
     use Action::*;
     match act {
+        Credentials {
+            action,
+            public_key,
+            device,
+            fingerprint,
+            days,
+            commit,
+            digest,
+        } => credentials::run(
+            db,
+            credentials::Request {
+                action,
+                public_key,
+                device,
+                fingerprint,
+                days,
+                commit,
+                digest,
+            },
+        ),
         Web { port, manage } => {
             web::serve(db, port, manage)?;
             Ok(Value::Null)
@@ -1345,6 +1383,11 @@ fn execute(db: &Db, act: Action, language: &str) -> Result<Value> {
 fn entry() -> Result<()> {
     let cli = Cli::parse();
     let act = cli.action.unwrap_or(Action::Menu);
+    if let Action::Credentials { action, .. } = &act
+        && matches!(action.as_str(), "generate" | "password")
+    {
+        ensure!(!cli.json, "密码操作仅支持交互终端");
+    }
     if let Action::WebWorker { port } = act {
         return web::worker(port);
     }

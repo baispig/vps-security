@@ -13,7 +13,7 @@ import time
 assert os.geteuid() == 0 and os.environ.get("SSH_CONNECTION")
 assert Path("/var/lib/cloud/data/instance-id").read_text().strip() == "vps-security-600"
 operation = sys.argv[1]
-assert operation in {"reject", "confirm", "cancel", "move", "verbose"}
+assert operation in {"reject", "confirm", "cancel", "move", "verbose", "credentials"}
 
 
 def own_tty():
@@ -37,7 +37,13 @@ p = subprocess.Popen(["/usr/local/sbin/vps-security", "menu"], preexec_fn=own_tt
                      stdin=slave, stdout=slave, stderr=slave)
 try:
     first = expect("选择 > ")
-    if operation == "verbose":
+    if operation == "credentials":
+        os.write(master, b"k\r")
+        view = expect("当前管理账号 > ")
+        assert "自动吊销旧密钥" in view and "密码轮换提醒" in view
+        os.write(master, b"0\r")
+        expect("选择 > ")
+    elif operation == "verbose":
         assert "公钥日志部分" in first
         os.write(master, b"12\r")
         assert "增强公钥日志" in expect("登录策略 > ")

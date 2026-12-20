@@ -1,5 +1,4 @@
-//! The sole writable auth file is an owned, canonical drop-in. Never edit
-//! user keys, the vendor config, sudoers, or load configuration from a path.
+//! Only manage owned drop-ins. Preserve user keys, vendor config and sudoers.
 use crate::*;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -98,6 +97,7 @@ fn inspect(context: Option<&str>) -> Result<Settings> {
                     | "authenticationmethods"
                     | "channeltimeout"
                     | "authorizedkeysfile"
+                    | "revokedkeys"
                     | "maxauthtries"
                     | "allowusers"
                     | "allowgroups"
@@ -124,7 +124,7 @@ fn describe(settings: &Settings) -> Value {
 pub fn logging() -> Value {
     describe(&inspect(None).unwrap_or_default())
 }
-fn transport() -> Result<(String, String, u16)> {
+fn transport(require_key: bool) -> Result<(String, String, u16, Option<String>)> {
     let raw = transport_env().context("需要来自 SSH 的管理会话")?;
     let v = raw.split_whitespace().collect::<Vec<_>>();
     ensure!(v.len() == 4, "invalid SSH connection");
@@ -132,7 +132,7 @@ fn transport() -> Result<(String, String, u16)> {
     let remote: u16 = v[1].parse()?;
     let bind: IpAddr = v[2].parse()?;
     let port: u16 = v[3].parse()?;
-    ssh_port::login_on(port)?;
+    ssh_port::login_from(port, addr, remote)?;
     let user = std::env::var("SUDO_USER").unwrap_or_else(|_| "root".into());
     ensure!(
         !user.is_empty()
@@ -167,17 +167,24 @@ fn transport() -> Result<(String, String, u16)> {
         .lines()
         .find(|l| l.starts_with("Accepted ") && l.contains(&suffix));
     ensure!(
-        last.is_some_and(|l| l.starts_with(&prefix)),
+        last.is_some_and(
+            |l| l.starts_with(&prefix) || (!require_key && l.starts_with("Accepted password for "))
+        ),
         "请先使用公钥独立登录并通过 sudo 操作，无法核验时不修改认证配置"
     );
     Ok((
         user,
         format!("addr={addr},laddr={bind},lport={port},host={addr}"),
         port,
+        last.filter(|s| s.starts_with(&prefix))
+            .and_then(|l| l.split_whitespace().last())
+            .map(str::to_owned),
     ))
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Plan {
+    #[serde(default)]
+    device: Option<credentials::Change>,
     pub before: Options,
     pub after: Options,
     unit: String,
@@ -187,7 +194,7 @@ pub struct Plan {
 }
 impl Plan {
     pub fn changes(&self) -> Value {
-        json!({"before":self.before,"after":self.after})
+        json!({"before":self.before,"after":self.after,"device_change":self.device.as_ref().map(|d|d.summary())})
     }
     fn reload(&self, boot: bool) -> Result<()> {
         ensure!(
@@ -250,19 +257,77 @@ impl Plan {
     }
     pub fn stage(&self) -> Result<()> {
         ensure!(current()? == self.before, "SSH 配置已变化");
+        if let Some(d) = &self.device {
+            d.stage(&self.user)?;
+            self.validate_devices(d)?;
+            return self.reload(false);
+        }
         write(&self.after)?;
         self.verify()?;
         self.reload(false)
     }
+    fn validate_devices(&self, d: &credentials::Change) -> Result<()> {
+        capture("sshd", &["-t"]).context("sshd -t rejected changes")?;
+        let m = inspect(Some(&format!("user={},{}", self.user, self.context)))?;
+        d.verify(
+            &self.user,
+            m.get("authorizedkeysfile")
+                .context("无法确认托管公钥路径")?,
+        )
+    }
+    pub fn needs_key_only(&self) -> bool {
+        self.device
+            .as_ref()
+            .is_some_and(|d| d.migrate && !d.testing_only)
+    }
+    pub fn require_keys(&mut self) -> Result<()> {
+        self.device.as_mut().context("missing device")?.testing_only = true;
+        ensure!(current()? == self.before, "SSH 配置已变化");
+        write(&self.after)?;
+        self.verify()?;
+        self.reload(false)
+    }
+    pub fn finalize(&self) -> Result<()> {
+        if let Some(d) = &self.device {
+            d.finish(&self.user)?;
+            if d.revokes() {
+                capture("sshd", &["-t"]).context("sshd -t 拒绝吊销设置")?;
+                let m = inspect(Some(&format!("user={},{}", self.user, self.context)))?;
+                d.validate_revocation(&self.user, m.get("revokedkeys"), true)?;
+                self.reload(false)?;
+            }
+        }
+        Ok(())
+    }
+    pub fn changes_auth(&self) -> bool {
+        self.before != self.after
+    }
     pub fn confirm(&self) -> Result<()> {
-        let (user, _, port) = transport()?;
+        let (user, _, port, fp) = transport(true)?;
         ensure!(
-            user == self.user && port == self.port && current()? == self.after,
+            user == self.user
+                && port == self.port
+                && current()?
+                    == if self.needs_key_only() {
+                        self.before.clone()
+                    } else {
+                        self.after.clone()
+                    },
             "请用相同管理用户从新 SSH 会话确认"
         );
+        if let Some(d) = &self.device {
+            d.proof(fp.as_deref().context("缺少成功登录的公钥指纹")?)?;
+            self.validate_devices(d)?;
+            if self.needs_key_only() {
+                return Ok(());
+            }
+        }
         self.verify()
     }
     pub fn undo(&self, boot: bool) -> Result<()> {
+        if let Some(d) = &self.device {
+            d.undo(&self.user)?;
+        }
         let o = current()?;
         if o != self.before {
             ensure!(
@@ -273,6 +338,77 @@ impl Plan {
         }
         self.reload(boot)
     }
+}
+pub fn enroll(db: &Db, r: credentials::Request) -> Result<Value> {
+    let (user, context, port, _) = transport(false)?;
+    let old = db.state()?;
+    ensure!(
+        port == old.policy.ssh_port && peer().is_some_and(|(ip, _)| Some(ip) == old.policy.admin),
+        "请使用登记的 SSH 管理连接"
+    );
+    let before = current()?;
+    let mut after = before.clone();
+    let actual = inspect(Some(&format!("user={user},{context}")))?;
+    let global = inspect(None)?;
+    let base = global
+        .get("authorizedkeysfile")
+        .context("缺少 AuthorizedKeysFile")?;
+    ensure!(
+        actual.get("authorizedkeysfile") == Some(base),
+        "保留自定义 Match 授权路径"
+    );
+    for m in [&global, &actual] {
+        ensure!(
+            m.get("pubkeyauthentication").is_some_and(|v| v == "yes")
+                && m.get("authenticationmethods")
+                    .is_some_and(|v| matches!(v.as_str(), "any" | "publickey")),
+            "保留自定义认证或多因素策略"
+        );
+    }
+    let change = credentials::Change::prepare(&user, &r, base)?;
+    change.validate_revocation(&user, actual.get("revokedkeys"), false)?;
+    if change.revokes() {
+        ensure!(
+            global.get("revokedkeys").is_none_or(|s| s == "none"),
+            "请先核对系统全局 RevokedKeys"
+        );
+    }
+    if change.migrate {
+        ensure!(!before.keys, "已经启用仅密钥登录，请选择添加设备");
+        after.keys = true;
+    }
+    let unit = ["ssh.service", "sshd.service"]
+        .into_iter()
+        .find(|u| capture("systemctl", &["is-active", "--quiet", u]).is_some())
+        .context("SSH 服务未运行")?
+        .to_owned();
+    ensure!(
+        capture("systemctl", &["show", "--value", "-p", "CanReload", &unit])
+            .is_some_and(|s| s.trim() == "yes"),
+        "SSH 服务不支持安全重载"
+    );
+    let plan = Plan {
+        before,
+        after,
+        device: Some(change),
+        user,
+        context,
+        port,
+        unit,
+    };
+    let token = hash(&serde_json::to_vec(&(
+        &plan,
+        old.generation,
+        actual,
+        global,
+    ))?);
+    if !r.commit {
+        return Ok(
+            json!({"account":plan.user,"base_generation":old.generation,"changes":{"ssh_auth":plan.changes()},"policy_digest":token,"remote_confirmation":true}),
+        );
+    }
+    ensure!(r.digest == Some(token), "请重新预览核对设备与指纹");
+    policy::stage_auth(db, old, plan)
 }
 pub fn run(
     db: &Db,
@@ -295,7 +431,7 @@ pub fn run(
         );
     }
     policy::ready(db)?;
-    let (user, context, port) = transport()?;
+    let (user, context, port, _) = transport(true)?;
     let old = db.state()?;
     ensure!(
         port == old.policy.ssh_port && peer().is_some_and(|(ip, _)| Some(ip) == old.policy.admin),
@@ -363,6 +499,7 @@ pub fn run(
         "SSH 服务不支持安全重载"
     );
     let plan = Plan {
+        device: None,
         before,
         after,
         unit,
