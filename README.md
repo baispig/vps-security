@@ -1,4 +1,4 @@
-# VPS Security 6.0
+# VPS Security 6.1
 
 给单台 Linux VPS 使用的 Rust 防护工具。默认只保护本机 SSH，保留终端菜单，按需打开私有 Web 控制台。已有网站、反向代理和容器的主机可以按入口扩大范围。
 
@@ -6,10 +6,10 @@
 
 ## 一键安装
 
-**[v6.0.0 正式版](https://github.com/baispig/vps-security/releases/tag/v6.0.0)** 需要 Bash、curl、系统 CA、systemd 和 sudo 或 root。新格式独立部署，不迁移既有状态。安装器发现现有程序归属冲突会停止。先保留当前 SSH 窗口并确认有可用的管理控制台。
+**[v6.1.0 正式版](https://github.com/baispig/vps-security/releases/tag/v6.1.0)** 需要 Bash、curl、系统 CA、systemd 和 sudo 或 root。新格式独立部署，不迁移既有状态。安装器发现现有程序归属冲突会停止。先保留当前 SSH 窗口并确认有可用的管理控制台。
 
 ```bash
-(s=$(curl -qfsSL https://github.com/baispig/vps-security/releases/download/v6.0.0/install.sh) && bash -c "$s" --)
+(s=$(curl -qfsSL https://github.com/baispig/vps-security/releases/download/v6.1.0/install.sh) && bash -c "$s" --)
 ```
 
 1. 首次启用只接管识别到的 SSH 入口。默认启用 SSH 限速和自动处罚，Spamhaus DROP 拦截，**AS31898 仅观察**。无法识别 SSH 会话且未指定端口时进入观察模式。
@@ -24,9 +24,9 @@
 
 控制台默认只读。管理模式允许预演限时封禁和按编号解封。变更 SSH、全局规则及紧急恢复请使用终端。[连接、权限与故障排查](docs/web.md)
 
-## SSH 凭据管理（开发分支）
+## SSH 凭据管理
 
-首页按 **K**，或进入 **12 → 8**。支持生成强密码、到期提醒、添加设备、从密码迁移到公钥、轮换或吊销旧密钥。[查看操作步骤与本机密钥工具](docs/credentials.md)。上述 v6.0.0 正式版安装命令暂不包含此功能。
+首页按 **K**，或进入 **12 → 8**。支持生成强密码、到期提醒、添加设备、从密码迁移到公钥、轮换或吊销旧密钥。[查看操作步骤与本机密钥工具](docs/credentials.md)。
 
 ## SSH 自动防御
 
@@ -111,6 +111,6 @@
 - [入口、来源与策略文件](docs/policy.md) 解释优先级、端口映射和预览摘要。
 - [日常操作](docs/operations.md) 涵盖封禁、加固、通知、历史和卸载。
 - [命令与状态](docs/reference.md) 说明核验范围、计数口径、日志与文件。
-- [构建、测试和 CI](docs/development.md) 区分原生架构、发行版容器与整机测试。[版本说明](docs/releases/v6.0.0.md)
+- [构建、测试和 CI](docs/development.md) 区分原生架构、发行版容器与整机测试。[版本说明](docs/releases/v6.1.0.md)
 
 面向 AMD64、ARM64 的 Debian、Ubuntu 和 openSUSE。实际可用性取决于内核、nftables、网络权限和对应平台测试结果。

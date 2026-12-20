@@ -60,7 +60,10 @@ jobs:
           upload-artifact: false
           upload-release-assets: false
       - name: Compute hashes
-        run: cd dist && sha256sum vps-security-* install.sh sbom.spdx.json > SHA256SUMS
+        run: |
+          cp scripts/device.sh scripts/device.ps1 dist/
+          cd dist
+          sha256sum vps-security-* install.sh device.sh device.ps1 sbom.spdx.json > SHA256SUMS
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
         with:
           subject-path: 'dist/*'

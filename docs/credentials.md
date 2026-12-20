@@ -2,11 +2,11 @@
 
 [返回首页](../README.md) · [紧急恢复](troubleshooting.md)
 
-在开发版服务器运行 `sudo vps-security menu`，按 **K** 或选 **12 → 8**。操作对象是当前 sudo 用户，直接以 root 登录时为 root。首页会显示账号、可管理的公钥指纹和密码状态。使用安装时登记的管理地址，保留当前 SSH 窗口，确保你有云控制台救援途径。
+在装有 v6.1.0 的服务器运行 `sudo vps-security menu`，按 **K** 或选 **12 → 8**。操作对象是当前 sudo 用户，直接以 root 登录时为 root。首页会显示账号、可管理的公钥指纹和密码状态。使用安装时登记的管理地址，保留当前 SSH 窗口，确保你有云控制台救援途径。
 
 ## 先在自己的电脑生成新密钥
 
-Windows 使用 [device.ps1](../scripts/device.ps1)，在 PowerShell 运行 `./scripts/device.ps1`。Linux 或 macOS 使用 [device.sh](../scripts/device.sh)，运行 `bash scripts/device.sh`。两者都使用本机 OpenSSH 生成独立的 Ed25519 密钥文件。请设置密钥口令，并备份私钥。
+Windows 使用 [device.ps1](https://github.com/baispig/vps-security/releases/download/v6.1.0/device.ps1)，在 PowerShell 运行 `./device.ps1`。Linux 或 macOS 使用 [device.sh](https://github.com/baispig/vps-security/releases/download/v6.1.0/device.sh)，运行 `bash device.sh`。两者都使用本机 OpenSSH 生成独立的 Ed25519 密钥文件。请设置密钥口令，并备份私钥。
 
 程序显示文件位置、公钥、指纹和新连接命令。按 **P** 复制公钥。私钥只在本机使用，按 **S** 显示或 **C** 复制都要再输入 `PRIVATE`。剪贴板历史、同步和终端记录可能保留副本。按 **X** 清空当前剪贴板，历史记录需另外清除。缺少剪贴板工具时可手动选中复制。粘贴到服务器的只能是 `ssh-ed25519` 开头的公钥。
 

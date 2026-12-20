@@ -5,7 +5,7 @@ set -euo pipefail
 umask 077
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 repo=baispig/vps-security
-tag=v6.0.0
+tag=v6.1.0
 commit=UNSET
 proof=UNSET
 sha_x86_64=UNSET
